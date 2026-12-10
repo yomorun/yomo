@@ -94,7 +94,7 @@ pub struct Config {
     pub auth_scheme: AuthScheme,
 }
 
-pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 180;
 
@@ -494,6 +494,16 @@ mod tests {
         clear_agent_context(&mut request);
 
         assert!(request.agent_context.is_none());
+    }
+
+    #[test]
+    fn config_uses_extended_default_request_timeout() {
+        let config = Config::new("test-key");
+        assert_eq!(
+            config.request_timeout,
+            Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS)
+        );
+        assert_eq!(DEFAULT_REQUEST_TIMEOUT_SECS, 1800);
     }
 
     #[test]
