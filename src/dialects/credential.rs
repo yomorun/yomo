@@ -129,7 +129,11 @@ fn proxy_credentials(proxy: &Intercept) -> Option<(String, String)> {
         .map(|(username, password)| (username.to_owned(), password.to_owned()))
 }
 
-pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
+/// Overall timeout for upstream requests made with the shared client.
+///
+/// Responses and Gemini `generateContent` rely on this limit; the chat client
+/// sets the same per-request timeout explicitly.
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 1800;
 
 /// Largest proxy `CONNECT` response head accepted before giving up.
 const MAX_PROXY_RESPONSE_HEAD_BYTES: usize = 8 * 1024;
@@ -460,6 +464,11 @@ impl GcpTokenCache {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn shared_client_request_timeout_allows_long_running_upstreams() {
+        assert_eq!(DEFAULT_REQUEST_TIMEOUT_SECS, 1800);
+    }
 
     struct CountingFetcher {
         calls: AtomicUsize,
