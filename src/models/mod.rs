@@ -51,6 +51,8 @@ pub mod gpt_6_astra;
 pub mod gpt_6_luna;
 /// GPT-6 Sol Responses profile.
 pub mod gpt_6_sol;
+/// Hy4 flash request profile.
+pub mod hy4_flash;
 
 /// Gemini 3.8 Flash request profile.
 pub mod gemini_3_8_flash;
@@ -439,6 +441,7 @@ impl ModelProfileRegistry {
             "minimax-m2.7".to_owned(),
             Arc::new(minimax_m2_7::MinimaxM27Profile),
         );
+        profiles.insert("hy4-flash".to_owned(), Arc::new(hy4_flash::Hy4FlashProfile));
         Self {
             profiles,
             default: Arc::new(DefaultModelProfile),
