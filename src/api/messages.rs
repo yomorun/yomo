@@ -1240,6 +1240,54 @@ mod tests {
     }
 
     #[test]
+    fn message_level_output_config_is_not_retained() {
+        let raw = json!({
+            "model":"claude-fable-5-2",
+            "max_tokens":1024,
+            "messages":[
+                {
+                    "role":"system",
+                    "content":[{"type":"text","text":"# Environment"}],
+                    "output_config":{"effort":"medium"}
+                },
+                {
+                    "role":"user",
+                    "content":"hello",
+                    "output_config":{"effort":"medium"}
+                }
+            ],
+            "output_config":{"effort":"high"}
+        });
+        let request = request_from_value(&raw).expect("request");
+        assert!(
+            request
+                .instructions
+                .iter()
+                .flatten()
+                .chain(&request.input)
+                .all(|item| item
+                    .source_extensions
+                    .as_ref()
+                    .and_then(|extensions| extensions.fields.get("output_config"))
+                    .is_none())
+        );
+
+        let native = request_to_value(&request).expect("native");
+        assert_eq!(
+            native["system"],
+            json!([{"type":"text","text":"# Environment"}])
+        );
+        assert!(
+            native["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .all(|message| message.get("output_config").is_none())
+        );
+        assert_eq!(native["output_config"]["effort"], json!("high"));
+    }
+
+    #[test]
     fn output_config_effort_is_visible_to_capabilities_and_native_format_is_preserved() {
         let raw = json!({"model":"claude","max_tokens":8192,
             "messages":[{"role":"user","content":"hello"}],
