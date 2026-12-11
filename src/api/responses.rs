@@ -623,6 +623,7 @@ fn item_value(item: &UnifiedInputItem) -> Result<Value, String> {
     merge_extensions(&mut value, item.source_extensions.as_ref(), PROTOCOL);
     Ok(value)
 }
+
 /// Drop empty text parts and message items that carry no content at all.
 fn prune_empty_message_items(items: &mut Vec<Value>) {
     for item in items.iter_mut() {
@@ -1013,6 +1014,12 @@ pub struct ResponsesSseState {
     message_states: std::collections::HashMap<String, MessageStreamState>,
     /// reasoning summary state keyed by item_id.
     reasoning_states: std::collections::HashMap<String, ReasoningStreamState>,
+    /// Upstream reasoning items keyed by item_id, so emitted items keep the
+    /// provider's `encrypted_content` and native content instead of only the
+    /// summary text. Stateless replay with `store: false` depends on it.
+    reasoning_items: HashMap<String, UnifiedOutputItem>,
+    /// Reasoning items already emitted in this response.
+    closed_reasoning: std::collections::HashSet<String>,
     /// function call state keyed by call_id.
     function_call_states: std::collections::HashMap<String, FunctionCallStreamState>,
     next_output_index: i64,
@@ -1060,6 +1067,98 @@ impl ResponsesSseState {
         let sequence = self.sequence;
         self.sequence += 1;
         sequence
+    }
+
+    /// Client-visible id for a reasoning item.
+    ///
+    /// A Responses upstream already issues `rs_`-prefixed item ids, and the
+    /// client replays them verbatim: prefixing them again produces an id the
+    /// upstream cannot verify when the replayed item carries no encrypted
+    /// content. Other dialects have no reasoning id of their own and still need
+    /// a distinct id so the reasoning item cannot collide with the message item
+    /// that shares its id.
+    fn emitted_reasoning_id(source_id: &str, output_index: i64) -> String {
+        if source_id.is_empty() {
+            format!("rs_reasoning_{output_index}")
+        } else if source_id.starts_with("rs_") {
+            source_id.to_owned()
+        } else {
+            format!("rs_{source_id}")
+        }
+    }
+
+    /// Record a native reasoning item and open its lifecycle.
+    ///
+    /// The item is kept so the frames emitted when the item closes carry the
+    /// provider's `encrypted_content` (stateless replay needs it) and start the
+    /// lifecycle even when the provider reports no summary text at all.
+    fn track_reasoning_item(&mut self, item: &UnifiedOutputItem, start: bool) {
+        let UnifiedOutputItemKind::Reasoning {
+            summary,
+            content,
+            encrypted_content,
+        } = &item.kind
+        else {
+            return;
+        };
+        let has_payload = encrypted_content
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || !summary.is_empty()
+            || content.as_ref().is_some_and(|parts| !parts.is_empty());
+        if !has_payload {
+            return;
+        }
+        let id = &item.identity.internal_id;
+        if self.closed_reasoning.contains(id) {
+            return;
+        }
+        if !self.reasoning_states.contains_key(id) {
+            if !start {
+                return;
+            }
+            let output_index = self.next_output_index;
+            self.next_output_index += 1;
+            self.reasoning_states.insert(
+                id.clone(),
+                ReasoningStreamState {
+                    item_id: Self::emitted_reasoning_id(id, output_index),
+                    output_index,
+                    ..Default::default()
+                },
+            );
+        }
+        self.reasoning_items.insert(id.clone(), item.clone());
+    }
+
+    /// Native reasoning item emitted to the client.
+    ///
+    /// The recorded provider item wins so `encrypted_content` and native
+    /// content survive; the summary text accumulated from deltas fills in when
+    /// the provider reported the summary only through stream events.
+    fn reasoning_item_value(
+        stored: Option<&UnifiedOutputItem>,
+        item_id: &str,
+        summary_text: &str,
+    ) -> Value {
+        let mut value = stored
+            .and_then(|item| item_value(&item.as_input()).ok())
+            .unwrap_or_else(|| json!({"type": "reasoning"}));
+        if let Some(object) = value.as_object_mut() {
+            object.insert("id".to_string(), json!(item_id));
+            object.insert("type".to_string(), json!("reasoning"));
+            let has_summary = object
+                .get("summary")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| !parts.is_empty());
+            if !has_summary {
+                object.insert(
+                    "summary".to_string(),
+                    json!([{"type": "summary_text", "text": summary_text}]),
+                );
+            }
+        }
+        value
     }
 
     fn frame(event: &ResponsesStreamEvent) -> String {
@@ -1231,7 +1330,7 @@ impl ResponsesSseState {
                             let reasoning_output_index = self.next_output_index;
                             self.next_output_index += 1;
                             ReasoningStreamState {
-                                item_id: format!("rs_{id}"),
+                                item_id: Self::emitted_reasoning_id(id, reasoning_output_index),
                                 output_index: reasoning_output_index,
                                 ..Default::default()
                             }
@@ -1254,14 +1353,15 @@ impl ResponsesSseState {
                 };
                 if emit_reasoning_item_added {
                     self.ensure_started(&mut frames);
+                    let mut item = Self::reasoning_item_value(
+                        self.reasoning_items.get(id),
+                        &reasoning_item_id,
+                        "",
+                    );
+                    item["summary"] = json!([]);
                     frames.push(Self::frame(&ResponsesStreamEvent::OutputItemAdded {
                         output_index,
-                        item: serde_json::from_value(json!({
-                            "id": reasoning_item_id,
-                            "type": "reasoning",
-                            "summary": []
-                        }))
-                        .expect("reasoning item"),
+                        item: serde_json::from_value(item).expect("reasoning item"),
                         sequence_number: self.next_sequence(),
                         extra: Default::default(),
                     }));
@@ -1293,6 +1393,16 @@ impl ResponsesSseState {
                         },
                     ));
                 }
+            }
+            UnifiedEventKind::OutputItemAdded { item }
+                if matches!(item.kind, UnifiedOutputItemKind::Reasoning { .. }) =>
+            {
+                self.track_reasoning_item(item, true);
+            }
+            UnifiedEventKind::OutputItemDone { item }
+                if matches!(item.kind, UnifiedOutputItemKind::Reasoning { .. }) =>
+            {
+                self.track_reasoning_item(item, false);
             }
             UnifiedEventKind::OutputItemAdded { item }
                 if matches!(item.kind, UnifiedOutputItemKind::FunctionCall { .. }) =>
@@ -1548,16 +1658,17 @@ impl ResponsesSseState {
         let Some(state) = self.reasoning_states.remove(id) else {
             return;
         };
+        self.closed_reasoning.insert(id.to_string());
+        let stored = self.reasoning_items.remove(id);
         let output_index = state.output_index;
         let item_id = state.item_id;
         let text = state.text;
         if !state.item_added {
+            let mut added = Self::reasoning_item_value(stored.as_ref(), &item_id, "");
+            added["summary"] = json!([]);
             frames.push(Self::frame(&ResponsesStreamEvent::OutputItemAdded {
                 output_index,
-                item: serde_json::from_value(json!({
-                    "id": item_id, "type": "reasoning", "summary": []
-                }))
-                .expect("reasoning item"),
+                item: serde_json::from_value(added).expect("reasoning item"),
                 sequence_number: self.next_sequence(),
                 extra: Default::default(),
             }));
@@ -1608,10 +1719,11 @@ impl ResponsesSseState {
         ));
         frames.push(Self::frame(&ResponsesStreamEvent::OutputItemDone {
             output_index,
-            item: serde_json::from_value(json!({
-                "id": item_id, "type": "reasoning",
-                "summary": [{"type": "summary_text", "text": text}]
-            }))
+            item: serde_json::from_value(Self::reasoning_item_value(
+                stored.as_ref(),
+                &item_id,
+                &text,
+            ))
             .expect("reasoning item"),
             sequence_number: self.next_sequence(),
             extra: Default::default(),
@@ -2464,6 +2576,104 @@ mod tests {
         assert!(delta_pos < text_done_pos);
         assert!(text_done_pos < part_done_pos);
         assert!(joined.contains("\"text\":\"think\""));
+    }
+
+    #[test]
+    fn stream_reasoning_keeps_upstream_id_and_encrypted_content() {
+        let mut state = ResponsesSseState::new();
+        let mut frames = Vec::new();
+        let reasoning = UnifiedOutputItem::new(
+            "rs_upstream".into(),
+            UnifiedOutputItemKind::Reasoning {
+                summary: vec![],
+                content: None,
+                encrypted_content: Some("enc-blob".into()),
+            },
+        );
+        let events = vec![
+            created("resp_1", "gpt-6.2-sol"),
+            UnifiedEvent::new(UnifiedEventKind::OutputItemAdded {
+                item: reasoning.clone(),
+            })
+            .located(0, "rs_upstream".into(), 0, None),
+            UnifiedEvent::new(UnifiedEventKind::ReasoningSummaryTextDelta {
+                delta: "plan".into(),
+            })
+            .located(
+                0,
+                "rs_upstream".into(),
+                0,
+                Some(UnifiedPartLocation::ReasoningSummary(0)),
+            ),
+            message("msg_1", false),
+            text("msg_1", "answer", false),
+            message("msg_1", true),
+            completed("stop"),
+        ];
+        for event in &events {
+            frames.extend(state.on_event(event));
+        }
+        let joined = frames.join("");
+
+        assert!(!joined.contains("rs_rs_"), "{joined}");
+        assert!(!joined.contains("rs_rs_upstream"), "{joined}");
+        let done = frames
+            .iter()
+            .find(|frame| {
+                frame.contains("event: response.output_item.done")
+                    && frame.contains("\"type\":\"reasoning\"")
+            })
+            .expect("reasoning item done frame");
+        assert!(done.contains("\"id\":\"rs_upstream\""), "{done}");
+        assert!(
+            done.contains("\"encrypted_content\":\"enc-blob\""),
+            "{done}"
+        );
+        assert!(done.contains("\"text\":\"plan\""), "{done}");
+    }
+
+    /// Providers such as Azure report reasoning only as encrypted content; the
+    /// item still has to reach the client so it can replay it statelessly.
+    #[test]
+    fn stream_reasoning_with_only_encrypted_content_is_emitted() {
+        let mut state = ResponsesSseState::new();
+        let mut frames = Vec::new();
+        let reasoning = UnifiedOutputItem::new(
+            "rs_enc_only".into(),
+            UnifiedOutputItemKind::Reasoning {
+                summary: vec![],
+                content: None,
+                encrypted_content: Some("enc-only".into()),
+            },
+        );
+        let events = vec![
+            created("resp_1", "gpt-6.2-sol"),
+            UnifiedEvent::new(UnifiedEventKind::OutputItemAdded {
+                item: reasoning.clone(),
+            })
+            .located(0, "rs_enc_only".into(), 0, None),
+            UnifiedEvent::new(UnifiedEventKind::OutputItemDone { item: reasoning }).located(
+                0,
+                "rs_enc_only".into(),
+                0,
+                None,
+            ),
+            message("msg_1", false),
+            text("msg_1", "answer", false),
+            message("msg_1", true),
+            completed("stop"),
+        ];
+        for event in &events {
+            frames.extend(state.on_event(event));
+        }
+        let joined = frames.join("");
+
+        assert!(!joined.contains("rs_rs_"), "{joined}");
+        assert!(joined.contains("\"id\":\"rs_enc_only\""), "{joined}");
+        assert!(
+            joined.contains("\"encrypted_content\":\"enc-only\""),
+            "{joined}"
+        );
     }
 
     #[test]
