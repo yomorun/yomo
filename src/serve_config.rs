@@ -59,6 +59,9 @@ pub struct ModelConfig {
     pub dialect: Option<Dialect>,
     /// Explicit paths for opaque, non-conversation forwarding.
     pub serve: Option<Vec<String>>,
+    /// Optional service-side transform selector for opaque ModelAPI routes.
+    /// Yomo preserves this metadata but does not execute the transform.
+    pub transform: Option<String>,
     /// Public response identity policy.
     pub response_model: Option<String>,
 }
@@ -531,6 +534,23 @@ mod binding_tests {
         .expect("model schema");
         let bindings = resolve_model_bindings(&providers, &models).expect("opaque binding");
         assert_eq!(bindings[0].dialect, None);
+    }
+
+    #[test]
+    fn opaque_model_transform_is_preserved_as_service_metadata() {
+        let models = serde_json::from_value::<BTreeMap<String, ModelConfig>>(serde_json::json!({
+            "mai-image-2.7": {
+                "upstream": {"provider": "azure.mai"},
+                "serve": ["/images/generations", "/images/edits"],
+                "transform": "azure-mai-image"
+            }
+        }))
+        .expect("model transform metadata");
+
+        assert_eq!(
+            models["mai-image-2.7"].transform.as_deref(),
+            Some("azure-mai-image")
+        );
     }
 
     #[test]
