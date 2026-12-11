@@ -295,6 +295,18 @@ fn strip_bedrock_unsupported_beta_fields(value: &mut Value) {
     obj.remove("context_management");
     obj.remove("effort");
 
+    // `per-turn-control-2026-07-01` attaches `output_config` to individual messages
+    // (e.g. a mid-conversation `system` message). Bedrock InvokeModel does not
+    // forward HTTP `anthropic-beta` headers and rejects `messages[*].output_config`
+    // with `Extra inputs are not permitted`.
+    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if let Some(msg_obj) = message.as_object_mut() {
+                msg_obj.remove("output_config");
+            }
+        }
+    }
+
     let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) else {
         return;
     };
@@ -443,7 +455,14 @@ mod tests {
         let request = json!({
             "model": "claude-sonnet-4",
             "stream": true,
-            "messages": [{"role": "user", "content": "hello"}],
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": "# Environment"}],
+                    "output_config": {"effort": "medium"}
+                }
+            ],
             "context_management": {"enabled": true},
             "effort": "medium",
             "tools": [
@@ -469,6 +488,8 @@ mod tests {
 
         assert!(parsed.get("context_management").is_none());
         assert!(parsed.get("effort").is_none());
+        assert!(parsed["messages"][1].get("output_config").is_none());
+        assert_eq!(parsed["messages"][1]["role"], json!("system"));
         assert!(parsed.get("model").is_none());
         assert!(parsed.get("stream").is_none());
         assert_eq!(
