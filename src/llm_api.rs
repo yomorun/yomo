@@ -1217,7 +1217,15 @@ where
                                 &stream_error_metadata,
                                 err,
                             );
-                            for frame in render_responses_error_frames(&error_response) {
+                            let error = error_response.error;
+                            let failure = UnifiedResponseError {
+                                code: error.code.or_else(|| Some(error.r#type.clone())),
+                                message: error.message,
+                                error_type: Some(error.r#type),
+                                param: error.param,
+                                source_extensions: None,
+                            };
+                            for frame in sse_state.fail(&failure) {
                                 yield Ok(Bytes::from(frame));
                             }
                             return;
@@ -1262,32 +1270,6 @@ where
             Ok(response)
         }
     }
-}
-
-fn render_responses_error_frames(error_response: &LlmErrorResponse) -> Vec<String> {
-    use crate::api::responses;
-    use crate::provider::UnifiedEvent;
-    let code = error_response
-        .error
-        .code
-        .clone()
-        .unwrap_or_else(|| error_response.error.r#type.clone());
-    let message = error_response.error.message.clone();
-    // Mid-stream errors go through the response.failed frame (same channel as normal events).
-    let mut state = responses::ResponsesSseState::new();
-    state.on_event(&UnifiedEvent::new(UnifiedEventKind::ResponseCreated {
-        response: UnifiedResponse::new("error".into(), String::new()),
-    }));
-    state.on_event(&UnifiedEvent::new(UnifiedEventKind::Failed {
-        error: UnifiedResponseError {
-            code: Some(code),
-            message,
-            error_type: Some(error_response.error.r#type.clone()),
-            param: error_response.error.param.clone(),
-            source_extensions: None,
-        },
-        response: None,
-    }))
 }
 
 fn log_bad_request<M: fmt::Debug>(
@@ -1743,7 +1725,7 @@ mod messages_golden_tests {
         .expect("app")
     }
 
-    async fn streaming_messages_app() -> axum::Router {
+    async fn streaming_app(body: String) -> axum::Router {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind upstream");
@@ -1751,12 +1733,7 @@ mod messages_golden_tests {
         tokio::spawn(async move {
             let upstream = axum::Router::new().route(
                 "/v1/chat/completions",
-                axum::routing::post(|| async {
-                    let body = concat!(
-                        "data: {\"id\":\"msg_stream\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,\"model\":\"claude-golden\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n",
-                        "data: {\"id\":\"msg_stream\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,\"model\":\"claude-golden\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\n\n",
-                        "data: [DONE]\n\n"
-                    );
+                axum::routing::post(move || async move {
                     (
                         [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
                         body,
@@ -1834,11 +1811,25 @@ mod messages_golden_tests {
         }
     }
 
+    const CHAT_TEXT_CHUNK: &str = concat!(
+        "data: {\"id\":\"msg_stream\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,",
+        "\"model\":\"claude-golden\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n"
+    );
+
     /// The first event's frames must reach the body: a Messages stream must open
     /// with message_start instead of starting at the first content block.
     #[tokio::test]
     async fn messages_stream_starts_with_message_start() {
-        let app = streaming_messages_app().await;
+        let body = [
+            CHAT_TEXT_CHUNK,
+            concat!(
+                "data: {\"id\":\"msg_stream\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,",
+                "\"model\":\"claude-golden\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
+                "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        ].concat();
+        let app = streaming_app(body).await;
         let request_body = serde_json::json!({
             "model": "claude-golden",
             "max_tokens": 100,
@@ -1868,6 +1859,59 @@ mod messages_golden_tests {
         );
         assert_eq!(body.matches("event: message_start\n").count(), 1);
         assert!(body.contains("event: message_stop\n"), "{body}");
+    }
+
+    async fn responses_stream_request(body: String) -> axum::response::Response {
+        let app = streaming_app(body).await;
+        let request_body = serde_json::json!({
+            "model": "claude-golden", "stream": true, "input": "hi"
+        });
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(request_body.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("response")
+    }
+
+    #[tokio::test]
+    async fn responses_stream_first_provider_error_is_http_error() {
+        let response = responses_stream_request("data: not JSON\n\n".into()).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers()["content-type"], "application/json");
+    }
+
+    #[tokio::test]
+    async fn responses_stream_provider_error_after_delta_fails_the_current_response() {
+        let response =
+            responses_stream_request([CHAT_TEXT_CHUNK, "data: not JSON\n\n"].concat()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&bytes);
+        let frames: Vec<serde_json::Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).expect("SSE JSON"))
+            .collect();
+        let [created, _, _, _, delta, failed] = frames.as_slice() else {
+            panic!("unexpected frames: {body}");
+        };
+        assert_eq!(created["type"], "response.created");
+        assert_eq!(delta["type"], "response.output_text.delta");
+        assert_eq!(failed["type"], "response.failed");
+        assert_eq!(failed["response"]["id"], "msg_stream");
+        assert_eq!(failed["response"]["id"], created["response"]["id"]);
+        assert_eq!(failed["response"]["model"], created["response"]["model"]);
+        assert_eq!(failed["response"]["error"]["code"], "internal_error");
+        for (sequence, frame) in frames.iter().enumerate() {
+            assert_eq!(frame["sequence_number"], sequence as i64);
+        }
     }
 
     /// Client tool loop golden: tool_result goes in and tool_use comes out on /messages.

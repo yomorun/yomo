@@ -7,7 +7,9 @@
 
 use serde_json::{Value, json};
 
-use crate::openai_responses_types::ResponsesStreamEvent;
+use crate::openai_responses_types::{
+    ResponsesFunctionCallItem, ResponsesOutputItem, ResponsesStreamEvent,
+};
 use crate::provider::{
     UnifiedCacheControl, UnifiedCandidate, UnifiedContentPart, UnifiedContentPartKind,
     UnifiedEnding, UnifiedInputItem, UnifiedInputItemKind, UnifiedMediaSource,
@@ -1003,7 +1005,6 @@ pub fn serialize_non_stream(response: &UnifiedResponse) -> Value {
 /// deltas -> content_part.done -> output_item.done -> response.completed.
 #[derive(Default)]
 pub struct ResponsesSseState {
-    started: bool,
     request_id: String,
     model: String,
     created_at: i64,
@@ -1020,13 +1021,13 @@ pub struct ResponsesSseState {
     reasoning_items: HashMap<String, UnifiedOutputItem>,
     /// Reasoning items already emitted in this response.
     closed_reasoning: std::collections::HashSet<String>,
-    /// function call state keyed by call_id.
-    function_call_states: std::collections::HashMap<String, FunctionCallStreamState>,
+    /// Function call state keyed by the IR item's internal ID.
+    function_call_states: HashMap<String, FunctionCallStreamState>,
     next_output_index: i64,
     /// Whether response.created / response.in_progress were already emitted.
     created_emitted: bool,
     progress_emitted: bool,
-    /// Function calls already closed because a following item started.
+    /// Internal IDs of calls whose lifecycle has already closed.
     closed_calls: std::collections::HashSet<String>,
     usage: Option<Value>,
     finished: bool,
@@ -1051,11 +1052,25 @@ struct ReasoningStreamState {
     part_started: bool,
 }
 
-#[derive(Default)]
 struct FunctionCallStreamState {
+    item_id: String,
+    call_id: String,
     output_index: i64,
     name: String,
     arguments: String,
+}
+
+impl FunctionCallStreamState {
+    fn output_item(&self, arguments: &str, status: &str) -> ResponsesOutputItem {
+        ResponsesOutputItem::FunctionCall(ResponsesFunctionCallItem {
+            r#type: Some("function_call".into()),
+            id: Some(self.item_id.clone()),
+            call_id: self.call_id.clone(),
+            name: self.name.clone(),
+            arguments: arguments.into(),
+            extra: HashMap::from([("status".into(), json!(status))]),
+        })
+    }
 }
 
 impl ResponsesSseState {
@@ -1212,16 +1227,16 @@ impl ResponsesSseState {
         match &event.kind {
             UnifiedEventKind::ResponseCreated { response } => {
                 if !self.created_emitted {
-                    self.started = true;
-                    self.request_id = response.id.clone();
-                    self.model = response.model.clone();
-                    self.created_at = response
-                        .created_at
-                        .unwrap_or_else(|| chrono::Utc::now().timestamp());
+                    self.set_response_identity(response);
                     self.ensure_started(&mut frames);
                 }
             }
-            UnifiedEventKind::ResponseInProgress { .. } => {
+            UnifiedEventKind::ResponseInProgress { response } => {
+                if !self.created_emitted
+                    && let Some(response) = response
+                {
+                    self.set_response_identity(response);
+                }
                 self.ensure_started(&mut frames);
                 if !self.progress_emitted {
                     self.emit_in_progress(&mut frames);
@@ -1407,62 +1422,36 @@ impl ResponsesSseState {
             UnifiedEventKind::OutputItemAdded { item }
                 if matches!(item.kind, UnifiedOutputItemKind::FunctionCall { .. }) =>
             {
-                self.tool_items
-                    .insert(item.identity.internal_id.clone(), item.clone());
+                let id = &item.identity.internal_id;
+                if !self.closed_calls.contains(id) && !self.function_call_states.contains_key(id) {
+                    self.tool_items.insert(id.clone(), item.clone());
+                }
             }
             UnifiedEventKind::ItemDelta {
                 delta: UnifiedItemDelta::FunctionArguments(arguments_delta),
             } => {
-                let item = self.tool_items.get(&id);
-                let (id, name) = item
-                    .and_then(|item| match &item.kind {
-                        UnifiedOutputItemKind::FunctionCall { call_id, name, .. } => {
-                            Some((call_id.clone(), name.clone()))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or((id.clone(), String::new()));
-                let id = &id;
-                let name = &name;
-                let mut emit_added = false;
-                let output_index = if let Some(existing) = self.function_call_states.get_mut(id) {
-                    existing.arguments.push_str(arguments_delta);
-                    existing.output_index
-                } else {
-                    let output_index = self.next_output_index;
-                    self.next_output_index += 1;
-                    self.items.insert(
-                        id.clone(),
-                        ("function_call".to_string(), name.clone(), output_index),
-                    );
-                    self.function_call_states.insert(
-                        id.clone(),
-                        FunctionCallStreamState {
-                            output_index,
-                            name: name.clone(),
-                            arguments: arguments_delta.clone(),
-                        },
-                    );
-                    emit_added = true;
-                    output_index
-                };
-                if emit_added {
-                    self.ensure_started(&mut frames);
-                    self.close_open_content_items(&mut frames);
-                    frames.push(Self::frame(&ResponsesStreamEvent::OutputItemAdded {
-                        output_index,
-                        item: serde_json::from_value(json!({
-                            "id": format!("fc_{id}"), "type": "function_call",
-                            "call_id": id, "name": name, "arguments": "", "status": "in_progress"
-                        }))
-                        .expect("function call item"),
-                        sequence_number: self.next_sequence(),
-                        extra: Default::default(),
-                    }));
+                if self.closed_calls.contains(&id) {
+                    return frames;
                 }
+                let (item_id, output_index) =
+                    if let Some(state) = self.function_call_states.get_mut(&id) {
+                        state.arguments.push_str(arguments_delta);
+                        (state.item_id.clone(), state.output_index)
+                    } else {
+                        let item = self.tool_items.remove(&id);
+                        let state = self.start_function_call(
+                            &id,
+                            item.as_ref(),
+                            arguments_delta.clone(),
+                            &mut frames,
+                        );
+                        let identity = (state.item_id.clone(), state.output_index);
+                        self.function_call_states.insert(id, state);
+                        identity
+                    };
                 frames.push(Self::frame(
                     &ResponsesStreamEvent::FunctionCallArgumentsDelta {
-                        item_id: id.clone(),
+                        item_id,
                         output_index,
                         content_index: None,
                         delta: arguments_delta.clone(),
@@ -1474,12 +1463,7 @@ impl ResponsesSseState {
             UnifiedEventKind::OutputItemDone { item }
                 if matches!(item.kind, UnifiedOutputItemKind::FunctionCall { .. }) =>
             {
-                let UnifiedOutputItemKind::FunctionCall { call_id, .. } = &item.kind else {
-                    unreachable!()
-                };
-                if !self.closed_calls.remove(call_id) {
-                    frames.extend(self.complete_function_call(item));
-                }
+                self.complete_function_call(item, &mut frames);
             }
             UnifiedEventKind::Usage { usage, .. } => {
                 let openai = crate::openai_http_mapping::map_usage_to_openai(usage);
@@ -1518,22 +1502,48 @@ impl ResponsesSseState {
                 frames.extend(self.close_pending_messages());
                 frames.extend(self.finish_frames(reason.as_deref()));
             }
-            UnifiedEventKind::Failed { error, .. } => {
-                let code = &error.code;
-                let message = &error.message;
-                let mut response = self.response_skeleton();
-                response["status"] = json!("failed");
-                response["error"] = json!({"code": code, "message": message});
-                frames.push(Self::frame(&ResponsesStreamEvent::ResponseFailed {
-                    response: serde_json::from_value(response).expect("failed response"),
-                    sequence_number: self.next_sequence(),
-                    extra: Default::default(),
-                }));
-                self.finished = true;
+            UnifiedEventKind::Failed { error, response } => {
+                if !self.created_emitted {
+                    if let Some(response) = response {
+                        self.set_response_identity(response);
+                    } else if let Some(id) = &event.response_id {
+                        self.request_id.clone_from(id);
+                    }
+                }
+                return self.fail(error);
             }
             _ => {}
         }
         frames
+    }
+
+    /// End this stream with `response.failed`, preserving its response identity
+    /// and continuing its sequence numbers. If necessary, emit the start frames
+    /// first. After any terminal event, return no frames.
+    pub fn fail(&mut self, error: &UnifiedResponseError) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        let mut frames = Vec::new();
+        self.ensure_started(&mut frames);
+        let mut response = self.response_skeleton();
+        response["status"] = json!("failed");
+        response["error"] = json!({"code": error.code, "message": error.message});
+        frames.push(Self::frame(&ResponsesStreamEvent::ResponseFailed {
+            response: serde_json::from_value(response).expect("failed response"),
+            sequence_number: self.next_sequence(),
+            extra: Default::default(),
+        }));
+        self.finished = true;
+        frames
+    }
+
+    fn set_response_identity(&mut self, response: &UnifiedResponse) {
+        self.request_id.clone_from(&response.id);
+        self.model.clone_from(&response.model);
+        self.created_at = response
+            .created_at
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
     }
 
     /// Emit response.created / response.in_progress exactly once, even when the
@@ -1543,7 +1553,6 @@ impl ResponsesSseState {
             return;
         }
         self.created_emitted = true;
-        self.started = true;
         if self.request_id.is_empty() {
             self.request_id = "response".to_string();
         }
@@ -1730,115 +1739,104 @@ impl ResponsesSseState {
         }));
     }
 
-    fn close_function_call_item(&mut self, id: &str, frames: &mut Vec<String>) {
-        let Some(state) = self.function_call_states.remove(id) else {
-            return;
+    fn start_function_call(
+        &mut self,
+        id: &str,
+        item: Option<&UnifiedOutputItem>,
+        arguments: String,
+        frames: &mut Vec<String>,
+    ) -> FunctionCallStreamState {
+        self.ensure_started(frames);
+        self.close_open_content_items(frames);
+        let (call_id, name) = match item.map(|item| &item.kind) {
+            Some(UnifiedOutputItemKind::FunctionCall { call_id, name, .. }) => {
+                (call_id.as_str(), name.as_str())
+            }
+            _ => (id, ""),
         };
-        self.closed_calls.insert(id.to_string());
-        let output_index = state.output_index;
-        frames.push(Self::frame(
-            &ResponsesStreamEvent::FunctionCallArgumentsDone {
-                item_id: id.to_string(),
-                output_index,
-                content_index: None,
-                arguments: state.arguments.clone(),
-                sequence_number: self.next_sequence(),
-                extra: Default::default(),
-            },
-        ));
-        frames.push(Self::frame(&ResponsesStreamEvent::OutputItemDone {
-            output_index,
-            item: serde_json::from_value(json!({
-                "id": format!("fc_{id}"), "type": "function_call",
-                "call_id": id, "name": state.name, "arguments": state.arguments,
-                "status": "completed"
-            }))
-            .expect("function call item"),
+        // Native Responses item IDs are replayable. Other dialects use the
+        // historical synthetic ID, distinct from the tool result's call_id.
+        let item_id = item
+            .and_then(|item| item.identity.source_id.as_deref())
+            .filter(|source_id| source_id.starts_with("fc") && *source_id != call_id)
+            .map_or_else(|| format!("fc_{call_id}"), str::to_owned);
+        let state = FunctionCallStreamState {
+            item_id,
+            call_id: call_id.to_owned(),
+            output_index: self.next_output_index,
+            name: name.to_owned(),
+            arguments,
+        };
+        self.next_output_index += 1;
+        frames.push(Self::frame(&ResponsesStreamEvent::OutputItemAdded {
+            output_index: state.output_index,
+            item: state.output_item("", "in_progress"),
             sequence_number: self.next_sequence(),
             extra: Default::default(),
         }));
+        state
     }
 
-    fn complete_function_call(&mut self, item: &crate::provider::UnifiedOutputItem) -> Vec<String> {
-        let mut frames = Vec::new();
+    fn close_function_call_item(&mut self, id: &str, frames: &mut Vec<String>) {
+        if let Some(state) = self.function_call_states.remove(id) {
+            self.closed_calls.insert(id.to_owned());
+            self.emit_function_call_done(state, frames);
+        }
+    }
+
+    fn complete_function_call(&mut self, item: &UnifiedOutputItem, frames: &mut Vec<String>) {
         let UnifiedOutputItemKind::FunctionCall {
-            call_id: id,
-            name,
-            arguments,
-            ..
+            name, arguments, ..
         } = &item.kind
         else {
-            return frames;
+            return;
         };
-        let mut created_from_done = false;
-        let (output_index, final_name, final_arguments) =
-            if let Some(state) = self.function_call_states.remove(id) {
-                let final_arguments = if arguments.is_empty() {
-                    state.arguments
-                } else {
-                    arguments.clone()
-                };
-                let final_name = if name.is_empty() {
-                    state.name
-                } else {
-                    name.clone()
-                };
-                (state.output_index, final_name, final_arguments)
-            } else {
-                let output_index = self
-                    .items
-                    .get(id)
-                    .map(|(_, _, index)| *index)
-                    .unwrap_or_else(|| {
-                        let index = self.next_output_index;
-                        self.next_output_index += 1;
-                        index
-                    });
-                created_from_done = !self.items.contains_key(id);
-                (output_index, name.clone(), arguments.clone())
-            };
-        if created_from_done {
-            self.items.insert(
-                id.clone(),
-                (
-                    "function_call".to_string(),
-                    final_name.clone(),
-                    output_index,
-                ),
-            );
-            frames.push(Self::frame(&ResponsesStreamEvent::OutputItemAdded {
-                output_index,
-                item: serde_json::from_value(json!({
-                    "id": format!("fc_{id}"), "type": "function_call",
-                    "call_id": id, "name": final_name, "arguments": "", "status": "in_progress"
-                }))
-                .expect("function call item"),
-                sequence_number: self.next_sequence(),
-                extra: Default::default(),
-            }));
+        let id = &item.identity.internal_id;
+        if !self.closed_calls.insert(id.clone()) {
+            return;
         }
+        let mut state = if let Some(state) = self.function_call_states.remove(id) {
+            state
+        } else {
+            let added = self.tool_items.remove(id);
+            let item = if item.identity.source_id.is_none() {
+                added.as_ref().unwrap_or(item)
+            } else {
+                item
+            };
+            self.start_function_call(id, Some(item), String::new(), frames)
+        };
+        if !name.is_empty() {
+            state.name.clone_from(name);
+        }
+        if !arguments.is_empty() {
+            state.arguments.clone_from(arguments);
+        }
+        self.emit_function_call_done(state, frames);
+    }
+
+    fn emit_function_call_done(
+        &mut self,
+        state: FunctionCallStreamState,
+        frames: &mut Vec<String>,
+    ) {
+        let item = state.output_item(&state.arguments, "completed");
         frames.push(Self::frame(
             &ResponsesStreamEvent::FunctionCallArgumentsDone {
-                item_id: id.clone(),
-                output_index,
+                item_id: state.item_id,
+                output_index: state.output_index,
                 content_index: None,
-                arguments: final_arguments.clone(),
+                arguments: state.arguments,
                 sequence_number: self.next_sequence(),
                 extra: Default::default(),
             },
         ));
         frames.push(Self::frame(&ResponsesStreamEvent::OutputItemDone {
-            output_index,
-            item: serde_json::from_value(json!({
-                "id": format!("fc_{id}"), "type": "function_call",
-                "call_id": id, "name": final_name, "arguments": final_arguments,
-                "status": "completed"
-            }))
-            .expect("function call item"),
+            output_index: state.output_index,
+            item,
             sequence_number: self.next_sequence(),
             extra: Default::default(),
         }));
-        frames
     }
 
     /// Close every open item; used by completion and stream teardown.
@@ -2504,31 +2502,212 @@ mod tests {
         assert!(joined.contains("\"text\":\"thinking\""));
     }
 
-    /// Mid-stream function_call event order: output_item.added -> arguments.delta* -> arguments.done -> output_item.done.
+    fn frame_data(frame: &str) -> Value {
+        let data = frame.lines().find_map(|line| line.strip_prefix("data: "));
+        serde_json::from_str(data.expect("SSE data line")).expect("SSE JSON")
+    }
+
     #[test]
     fn stream_function_call_sequence() {
         let mut state = ResponsesSseState::new();
         state.on_event(&created("resp_1", "m"));
-        let frames = tool("call_1", r#"{"cmd""#, false)
+        let mut events = tool("call_1", r#"{"cmd""#, false);
+        events.push(tool("call_1", r#":"ls"}"#, false).remove(1));
+        events.extend(tool("call_1", r#"{"cmd":"ls"}"#, true));
+        let frames: Vec<_> = events
+            .iter()
+            .flat_map(|event| state.on_event(event))
+            .map(|frame| frame_data(&frame))
+            .collect();
+        let [added, delta, second_delta, arguments_done, item_done] = frames.as_slice() else {
+            panic!("unexpected frames: {frames:?}");
+        };
+        assert_eq!(added["type"], "response.output_item.added");
+        assert_eq!(delta["type"], "response.function_call_arguments.delta");
+        assert_eq!(
+            second_delta["type"],
+            "response.function_call_arguments.delta"
+        );
+        assert_eq!(
+            arguments_done["type"],
+            "response.function_call_arguments.done"
+        );
+        assert_eq!(item_done["type"], "response.output_item.done");
+        assert_eq!(
+            added["item"],
+            json!({
+                "type": "function_call", "id": "fc_call_1", "call_id": "call_1",
+                "name": "shell", "arguments": "", "status": "in_progress"
+            })
+        );
+        for frame in [delta, second_delta, arguments_done] {
+            assert_eq!(frame["item_id"], added["item"]["id"]);
+        }
+        assert_eq!(item_done["item"]["id"], added["item"]["id"]);
+        assert_eq!(item_done["item"]["call_id"], "call_1");
+        assert_eq!(item_done["item"]["status"], "completed");
+        assert_eq!(arguments_done["arguments"], r#"{"cmd":"ls"}"#);
+        assert_eq!(item_done["item"]["arguments"], arguments_done["arguments"]);
+    }
+
+    #[test]
+    fn stream_native_function_call_preserves_source_item_id() {
+        let mut state = ResponsesSseState::new();
+        state.on_event(&created("resp_1", "m"));
+        let item_id = "fc_upstream";
+        let item = output_item_from_value(
+            &json!({
+                "type": "function_call", "id": item_id, "call_id": "call_upstream",
+                "name": "shell", "arguments": ""
+            }),
+            item_id.into(),
+        )
+        .expect("native item");
+        state.on_event(&UnifiedEvent::new(UnifiedEventKind::OutputItemAdded {
+            item: item.clone(),
+        }));
+        let delta = UnifiedEvent::new(UnifiedEventKind::ItemDelta {
+            delta: UnifiedItemDelta::FunctionArguments("{}".into()),
+        })
+        .located(0, item_id.into(), 0, None);
+        let mut frames = state.on_event(&delta);
+        frames.extend(
+            state.on_event(&UnifiedEvent::new(UnifiedEventKind::OutputItemDone {
+                item,
+            })),
+        );
+        let [added, delta, arguments_done, item_done] = frames.as_slice() else {
+            panic!("unexpected frames: {frames:?}");
+        };
+        assert_eq!(frame_data(added)["item"]["id"], item_id);
+        assert_eq!(frame_data(delta)["item_id"], item_id);
+        assert_eq!(frame_data(arguments_done)["item_id"], item_id);
+        let done = frame_data(item_done);
+        assert_eq!(done["item"]["id"], item_id);
+        assert_eq!(done["item"]["call_id"], "call_upstream");
+        assert_eq!(done["item"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn stream_function_call_done_without_delta_emits_consistent_item_id() {
+        let mut state = ResponsesSseState::new();
+        state.on_event(&created("resp_1", "m"));
+        let frames = state.on_event(&tool("call_1", "{}", true).remove(0));
+        let [added, arguments_done, item_done] = frames.as_slice() else {
+            panic!("unexpected frames: {frames:?}");
+        };
+        let added = frame_data(added);
+        let arguments_done = frame_data(arguments_done);
+        let item_done = frame_data(item_done);
+        assert_eq!(added["type"], "response.output_item.added");
+        assert_eq!(
+            arguments_done["type"],
+            "response.function_call_arguments.done"
+        );
+        assert_eq!(item_done["type"], "response.output_item.done");
+        assert_eq!(added["item"]["id"], "fc_call_1");
+        assert_eq!(arguments_done["item_id"], added["item"]["id"]);
+        assert_eq!(item_done["item"]["id"], added["item"]["id"]);
+        assert_eq!(item_done["item"]["call_id"], "call_1");
+    }
+
+    #[test]
+    fn stream_forced_function_call_close_keeps_the_item_id() {
+        let mut state = ResponsesSseState::new();
+        state.on_event(&created("resp_1", "m"));
+        let added_and_delta = tool("call_1", "{}", false)
             .iter()
             .flat_map(|event| state.on_event(event))
             .collect::<Vec<_>>();
-        assert!(frames[0].contains("event: response.output_item.added\n"));
-        assert!(frames[0].contains("\"name\":\"shell\""));
-        assert!(frames[1].contains("event: response.function_call_arguments.delta\n"));
-        assert!(frames[1].contains(r#""delta":"{\"cmd""#) || frames[1].contains("delta"));
-        assert!(frames[1].contains("response.function_call_arguments.delta"));
+        let item_id = frame_data(&added_and_delta[0])["item"]["id"].clone();
+        let frames = state.on_event(&message("msg_next", false));
+        let [arguments_done, item_done, next_item] = frames.as_slice() else {
+            panic!("unexpected frames: {frames:?}");
+        };
+        assert_eq!(frame_data(arguments_done)["item_id"], item_id);
+        assert_eq!(frame_data(item_done)["item"]["id"], item_id);
+        assert_eq!(frame_data(item_done)["item"]["call_id"], "call_1");
+        assert_eq!(frame_data(next_item)["item"]["id"], "msg_next");
+        assert!(
+            state
+                .on_event(&tool("call_1", "{}", true).remove(0))
+                .is_empty()
+        );
+    }
 
-        let frames_second_delta = state.on_event(&tool("call_1", r#":\"ls\"}"#, false).remove(1));
-        assert_eq!(frames_second_delta.len(), 1);
-        assert!(frames_second_delta[0].contains("event: response.function_call_arguments.delta\n"));
+    fn response_error() -> UnifiedResponseError {
+        UnifiedResponseError {
+            code: Some("upstream_error".into()),
+            error_type: None,
+            param: None,
+            message: "connection lost".into(),
+            source_extensions: None,
+        }
+    }
 
-        let frames = state.on_event(&tool("call_1", r#"{"cmd":"ls"}"#, true).remove(0));
-        assert_eq!(frames.len(), 2);
-        assert!(frames[0].contains("event: response.function_call_arguments.done\n"));
-        assert!(frames[0].contains(r#""arguments":"{\"cmd\":\"ls\"}""#));
-        assert!(frames[1].contains("event: response.output_item.done\n"));
-        assert!(frames[1].contains(r#""arguments":"{\"cmd\":\"ls\"}""#));
+    #[test]
+    fn stream_fail_uses_current_identity_and_next_sequence_without_completing_items() {
+        let mut state = ResponsesSseState::new();
+        let started = state.on_event(&created("resp_1", "public-model"));
+        state.on_event(&message("msg_1", false));
+        let delta = state.on_event(&text("msg_1", "partial", false));
+        let frames = state.fail(&response_error());
+        let [failed] = frames.as_slice() else {
+            panic!("unexpected frames: {frames:?}");
+        };
+        let failed = frame_data(failed);
+        let started = frame_data(&started[0]);
+        assert_eq!(failed["type"], "response.failed");
+        for field in ["id", "model", "created_at"] {
+            assert_eq!(failed["response"][field], started["response"][field]);
+        }
+        let prior_sequence = frame_data(delta.last().expect("delta"))["sequence_number"]
+            .as_i64()
+            .expect("sequence number");
+        assert_eq!(failed["sequence_number"], prior_sequence + 1);
+        assert_eq!(failed["response"]["status"], "failed");
+        assert_eq!(
+            failed["response"]["error"],
+            json!({
+                "code": "upstream_error", "message": "connection lost"
+            })
+        );
+        assert!(state.fail(&response_error()).is_empty());
+        assert!(state.finish().is_empty());
+    }
+
+    #[test]
+    fn stream_initial_failed_event_emits_start_frames_with_the_same_identity() {
+        let mut state = ResponsesSseState::new();
+        let frames = state.on_event(&UnifiedEvent::new(UnifiedEventKind::Failed {
+            error: response_error(),
+            response: Some(UnifiedResponse::new("resp_failed".into(), "m".into())),
+        }));
+        let [created, in_progress, failed] = frames.as_slice() else {
+            panic!("unexpected frames: {frames:?}");
+        };
+        for (sequence, (frame, event_type)) in [
+            (created, "response.created"),
+            (in_progress, "response.in_progress"),
+            (failed, "response.failed"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = frame_data(frame);
+            assert_eq!(frame["type"], event_type);
+            assert_eq!(frame["response"]["id"], "resp_failed");
+            assert_eq!(frame["response"]["model"], "m");
+            assert_eq!(frame["sequence_number"], sequence as i64);
+        }
+    }
+
+    #[test]
+    fn stream_fail_after_completion_emits_no_second_terminal() {
+        let mut state = ResponsesSseState::new();
+        state.on_event(&created("resp_1", "m"));
+        state.on_event(&completed("stop"));
+        assert!(state.fail(&response_error()).is_empty());
     }
 
     #[test]
