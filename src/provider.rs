@@ -1875,14 +1875,27 @@ impl<M: Send + Sync + 'static> Provider<M> for BoundProvider<M> {
 
 /// Validate and adapt a request immediately before an upstream call.
 ///
-/// Dialect-level rules (state that a dialect cannot carry, malformed numeric
-/// options) live here. Model-specific capability checks and rewrites are not
-/// performed; unsupported options are passed through to the upstream.
+/// Promotes compatibility controls from `chat_template_kwargs`, then applies the
+/// dialect-expressiveness checks in [`validate_bound_request`]. Model-specific
+/// capability checks and rewrites are not performed; unsupported options are
+/// passed through to the upstream.
 pub fn adapt_bound_request(
     request: &mut UnifiedRequest,
     binding: &ModelBinding,
 ) -> Result<(), ProviderError> {
     request.options.normalize_reasoning_controls();
+    validate_bound_request(request, binding)
+}
+
+/// Reject request state the bound dialect cannot express.
+///
+/// Unlike [`adapt_bound_request`] this never rewrites the request, so callers
+/// that own the upstream request (ModelAPI) only receive the rejections needed
+/// to avoid silently dropping semantics the target protocol cannot carry.
+pub fn validate_bound_request(
+    request: &UnifiedRequest,
+    binding: &ModelBinding,
+) -> Result<(), ProviderError> {
     let dialect = binding
         .dialect
         .ok_or_else(|| ProviderError::internal("conversation binding has no dialect"))?;
@@ -2113,6 +2126,40 @@ mod tests {
         assert_eq!(
             partial_thinking.thinking,
             Some(json!({"clear_thinking":true,"provider_extra":1}))
+        );
+    }
+
+    #[test]
+    fn validate_bound_request_does_not_promote_chat_template_controls() {
+        use std::collections::HashMap;
+
+        let binding = binding(Dialect::OpenAiChatCompletions);
+        let mut request = UnifiedRequest {
+            options: UnifiedRequestOptions {
+                chat_template_kwargs: Some(HashMap::from([(
+                    "reasoning_effort".to_owned(),
+                    json!("high"),
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(validate_bound_request(&request, &binding).is_ok());
+        assert_eq!(
+            request.options.reasoning_effort, None,
+            "ModelAPI validation must not rewrite compatibility controls"
+        );
+
+        assert!(adapt_bound_request(&mut request, &binding).is_ok());
+        assert_eq!(
+            request
+                .options
+                .reasoning_effort
+                .as_ref()
+                .and_then(ReasoningEffort::as_str),
+            Some("high"),
+            "agent adaptation still promotes chat_template_kwargs controls"
         );
     }
 

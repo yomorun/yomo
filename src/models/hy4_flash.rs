@@ -16,7 +16,8 @@
 //! Input: text, thinking history, and image parts (PNG/JPEG/WEBP/static GIF,
 //! at most 10 MB each and 600 images per request; Chat image detail is
 //! `auto`/`low`/`high` — `original` is Responses-only).
-//! Output: text only, capped at 65,536 tokens; request bodies capped at 100 MB.
+//! Output: text only; the output-token cap is enforced by TokenHub (its docs
+//! state 64k while the live API accepts more), request bodies capped at 100 MB.
 
 use std::io::{self, Write};
 
@@ -40,7 +41,6 @@ use super::profile_support::{
     unsupported_capability,
 };
 
-const MAX_OUTPUT_TOKENS: i64 = 65_536;
 const MAX_REQUEST_BODY_BYTES: usize = 100_000_000;
 const MAX_IMAGES_PER_REQUEST: usize = 600;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -72,10 +72,13 @@ impl ModelProfile for Hy4FlashProfile {
             return Ok(None);
         }
 
+        // Client-facing diagnostics must name the model the caller routed to,
+        // not the upstream deployment this alias resolves to.
+        let display_model = binding.public_model.as_str();
         let mut normalized_request = request.clone();
         normalized_request.options.reasoning_effort = normalize_effort(&normalized_request);
-        normalize_thinking(&mut normalized_request)?;
-        validate_request(&normalized_request)?;
+        normalize_thinking(&mut normalized_request, display_model)?;
+        validate_request(&normalized_request, display_model)?;
 
         let mut chat_request = to_chat_request(&normalized_request)?;
         chat_request.reasoning_effort = normalized_request.options.reasoning_effort.clone();
@@ -83,7 +86,7 @@ impl ModelProfile for Hy4FlashProfile {
         if chat_request.extra.remove("top_k").is_some() {
             debug!("hy4-flash profile: removed ignored top_k parameter");
         }
-        validate_serialized_request_size(&chat_request)?;
+        validate_serialized_request_size(&chat_request, display_model)?;
         Ok(Some(chat_request))
     }
 }
@@ -107,7 +110,10 @@ fn normalize_effort(request: &UnifiedRequest) -> Option<ReasoningEffort> {
     Some(forwarded)
 }
 
-fn normalize_thinking(request: &mut UnifiedRequest) -> Result<(), ModelProfileError> {
+fn normalize_thinking(
+    request: &mut UnifiedRequest,
+    display_model: &str,
+) -> Result<(), ModelProfileError> {
     // Adaptive means "let the provider decide", which is the Hy4 default
     // (thinking enabled); the control has no separate wire representation.
     drop_adaptive_thinking(request);
@@ -129,7 +135,7 @@ fn normalize_thinking(request: &mut UnifiedRequest) -> Result<(), ModelProfileEr
     };
     if !matches!(mode, "enabled" | "disabled") {
         return Err(unsupported_capability(
-            format!("hy4-flash does not support thinking.type `{mode}`"),
+            format!("{display_model} does not support thinking.type `{mode}`"),
             "thinking.type",
         ));
     }
@@ -144,18 +150,13 @@ fn normalize_thinking(request: &mut UnifiedRequest) -> Result<(), ModelProfileEr
     Ok(())
 }
 
-fn validate_request(request: &UnifiedRequest) -> Result<(), ModelProfileError> {
-    if let Some(max_output_tokens) = request.options.max_output_tokens
-        && max_output_tokens > MAX_OUTPUT_TOKENS
-    {
-        return Err(ModelProfileError::InvalidRequest {
-            message: format!(
-                "hy4-flash supports at most {MAX_OUTPUT_TOKENS} output tokens; requested {max_output_tokens}"
-            ),
-            param: Some("max_output_tokens".to_owned()),
-        });
-    }
-
+fn validate_request(
+    request: &UnifiedRequest,
+    display_model: &str,
+) -> Result<(), ModelProfileError> {
+    // Output-token limits are enforced by TokenHub, which accepts values above
+    // its documented 64k and truncates server-side, so rejecting them locally
+    // would fail requests the upstream serves.
     if request.options.audio.is_some()
         || request
             .options
@@ -168,7 +169,7 @@ fn validate_request(request: &UnifiedRequest) -> Result<(), ModelProfileError> {
             })
     {
         return Err(unsupported_capability(
-            "hy4-flash only supports text output",
+            format!("{display_model} only supports text output"),
             "modalities",
         ));
     }
@@ -184,16 +185,16 @@ fn validate_request(request: &UnifiedRequest) -> Result<(), ModelProfileError> {
         == Some("disabled");
     if !thinking_disabled && request.options.n.is_some_and(|n| n > 1) {
         return Err(ModelProfileError::InvalidRequest {
-            message: "hy4-flash requires n = 1 when thinking is enabled".to_owned(),
+            message: format!("{display_model} requires n = 1 when thinking is enabled"),
             param: Some("n".to_owned()),
         });
     }
 
     let mut media = MediaValidation::default();
     if let Some(instructions) = &request.instructions {
-        validate_items(instructions, &mut media)?;
+        validate_items(instructions, &mut media, display_model)?;
     }
-    validate_items(&request.input, &mut media)
+    validate_items(&request.input, &mut media, display_model)
 }
 
 #[derive(Default)]
@@ -204,16 +205,22 @@ struct MediaValidation {
 fn validate_items(
     items: &[UnifiedInputItem],
     media: &mut MediaValidation,
+    display_model: &str,
 ) -> Result<(), ModelProfileError> {
     for item in items {
         match &item.kind {
             UnifiedInputItemKind::Message { role, content, .. } => {
-                validate_content_parts(content, media, *role == UnifiedRole::Assistant)?;
+                validate_content_parts(
+                    content,
+                    media,
+                    *role == UnifiedRole::Assistant,
+                    display_model,
+                )?;
             }
             UnifiedInputItemKind::FunctionCallOutput {
                 output: UnifiedToolOutput::Content(content),
                 ..
-            } => validate_content_parts(content, media, false)?,
+            } => validate_content_parts(content, media, false, display_model)?,
             _ => {}
         }
     }
@@ -224,6 +231,7 @@ fn validate_content_parts(
     parts: &[UnifiedContentPart],
     media: &mut MediaValidation,
     skip_assistant_reasoning: bool,
+    display_model: &str,
 ) -> Result<(), ModelProfileError> {
     for part in parts {
         match &part.kind {
@@ -232,8 +240,9 @@ fn validate_content_parts(
             UnifiedContentPartKind::Thinking { .. } => {}
             UnifiedContentPartKind::RedactedThinking { .. } => {
                 return Err(ModelProfileError::UnsupportedConversion {
-                    message: "provider-specific redacted thinking cannot be converted to hy4-flash"
-                        .to_owned(),
+                    message: format!(
+                        "provider-specific redacted thinking cannot be converted to {display_model}"
+                    ),
                     param: Some("messages".to_owned()),
                 });
             }
@@ -242,7 +251,7 @@ fn validate_content_parts(
                 if media.images > MAX_IMAGES_PER_REQUEST {
                     return Err(ModelProfileError::InvalidRequest {
                         message: format!(
-                            "hy4-flash accepts at most {MAX_IMAGES_PER_REQUEST} images per request"
+                            "{display_model} accepts at most {MAX_IMAGES_PER_REQUEST} images per request"
                         ),
                         param: Some("messages".to_owned()),
                     });
@@ -253,18 +262,18 @@ fn validate_content_parts(
                         .any(|supported| supported.eq_ignore_ascii_case(detail))
                 {
                     return Err(unsupported_capability(
-                        format!("hy4-flash does not support image detail `{detail}`"),
+                        format!("{display_model} does not support image detail `{detail}`"),
                         "messages",
                     ));
                 }
-                validate_image_source(source)?;
+                validate_image_source(source, display_model)?;
             }
             UnifiedContentPartKind::File { .. }
             | UnifiedContentPartKind::Document { .. }
             | UnifiedContentPartKind::Audio { .. }
             | UnifiedContentPartKind::Other { .. } => {
                 return Err(unsupported_capability(
-                    "hy4-flash only supports text, thinking, and image inputs",
+                    format!("{display_model} only supports text, thinking, and image inputs"),
                     "messages",
                 ));
             }
@@ -273,39 +282,45 @@ fn validate_content_parts(
     Ok(())
 }
 
-fn validate_image_source(source: &UnifiedMediaSource) -> Result<(), ModelProfileError> {
+fn validate_image_source(
+    source: &UnifiedMediaSource,
+    display_model: &str,
+) -> Result<(), ModelProfileError> {
     if let Some(mime) = media_mime(source) {
         if SUPPORTED_IMAGE_MIMES.contains(&mime.as_str()) {
-            validate_image_size(source)?;
+            validate_image_size(source, display_model)?;
             return Ok(());
         }
         return Err(unsupported_capability(
-            format!("hy4-flash does not support image MIME type `{mime}`"),
+            format!("{display_model} does not support image MIME type `{mime}`"),
             "messages",
         ));
     }
 
     if let Some(extension) = media_extension(source) {
         if SUPPORTED_IMAGE_EXTENSIONS.contains(&extension.as_str()) {
-            validate_image_size(source)?;
+            validate_image_size(source, display_model)?;
             return Ok(());
         }
         return Err(unsupported_capability(
-            format!("hy4-flash does not support image extension `.{extension}`"),
+            format!("{display_model} does not support image extension `.{extension}`"),
             "messages",
         ));
     }
 
     if matches!(source, UnifiedMediaSource::FileId { .. }) {
         return Err(unsupported_capability(
-            "hy4-flash image inputs require an image URL or inline image data",
+            format!("{display_model} image inputs require an image URL or inline image data"),
             "messages",
         ));
     }
-    validate_image_size(source)
+    validate_image_size(source, display_model)
 }
 
-fn validate_image_size(source: &UnifiedMediaSource) -> Result<(), ModelProfileError> {
+fn validate_image_size(
+    source: &UnifiedMediaSource,
+    display_model: &str,
+) -> Result<(), ModelProfileError> {
     let Some(encoded) = media_base64_data(source) else {
         return Ok(());
     };
@@ -319,7 +334,7 @@ fn validate_image_size(source: &UnifiedMediaSource) -> Result<(), ModelProfileEr
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(ModelProfileError::InvalidRequest {
             message: format!(
-                "hy4-flash image inputs are limited to 10 MB ({} bytes)",
+                "{display_model} image inputs are limited to 10 MB ({} bytes)",
                 bytes.len()
             ),
             param: Some("messages".to_owned()),
@@ -375,19 +390,20 @@ fn normalize_mime(value: &str) -> String {
 
 fn validate_serialized_request_size(
     request: &ChatCompletionRequest,
+    display_model: &str,
 ) -> Result<(), ModelProfileError> {
     let mut counter = JsonByteCounter::default();
     serde_json::to_writer(&mut counter, request).map_err(|error| ModelProfileError::Internal {
         message: format!("serialize hy4-flash request for size validation: {error}"),
     })?;
-    validate_request_body_size(counter.bytes)
+    validate_request_body_size(counter.bytes, display_model)
 }
 
-fn validate_request_body_size(size: usize) -> Result<(), ModelProfileError> {
+fn validate_request_body_size(size: usize, display_model: &str) -> Result<(), ModelProfileError> {
     if size > MAX_REQUEST_BODY_BYTES {
         return Err(ModelProfileError::InvalidRequest {
             message: format!(
-                "hy4-flash request body exceeds the 100 MB limit ({} bytes)",
+                "{display_model} request body exceeds the 100 MB limit ({} bytes)",
                 size
             ),
             param: Some("messages".to_owned()),
@@ -426,8 +442,8 @@ mod tests {
     use crate::upstreams::Upstream;
 
     use super::{
-        Hy4FlashProfile, MAX_IMAGE_BYTES, MAX_IMAGES_PER_REQUEST, MAX_OUTPUT_TOKENS,
-        MAX_REQUEST_BODY_BYTES, SUPPORTED_EFFORTS, validate_request_body_size,
+        Hy4FlashProfile, MAX_IMAGE_BYTES, MAX_IMAGES_PER_REQUEST, MAX_REQUEST_BODY_BYTES,
+        SUPPORTED_EFFORTS, validate_request_body_size,
     };
 
     fn binding(upstream: Upstream, upstream_model: &str, dialect: Dialect) -> ModelBinding {
@@ -655,27 +671,80 @@ mod tests {
     }
 
     #[test]
-    fn enforces_output_and_body_limits() {
+    fn forwards_large_output_limits_and_enforces_body_limit() {
+        // TokenHub accepts output limits above its documented 64k and truncates
+        // server-side, so the profile forwards them instead of rejecting.
         let request = chat_request(json!({
             "model": "hy4-flash",
             "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": MAX_OUTPUT_TOKENS + 1
+            "max_tokens": 128_000
         }));
-        assert!(
-            Hy4FlashProfile
-                .to_openai_chat_request(
-                    &request,
-                    &binding(
-                        Upstream::Tokenhub,
-                        "hy4-flash",
-                        Dialect::OpenAiChatCompletions
-                    ),
-                )
-                .is_err()
+        let converted = Hy4FlashProfile
+            .to_openai_chat_request(
+                &request,
+                &binding(
+                    Upstream::Tokenhub,
+                    "hy4-flash",
+                    Dialect::OpenAiChatCompletions,
+                ),
+            )
+            .expect("convert request")
+            .expect("profile handles Chat");
+        assert_eq!(converted.max_completion_tokens, Some(128_000));
+
+        assert!(validate_request_body_size(MAX_REQUEST_BODY_BYTES + 1, "hy4-flash").is_err());
+        assert!(validate_request_body_size(MAX_REQUEST_BODY_BYTES, "hy4-flash").is_ok());
+    }
+
+    #[test]
+    fn error_messages_name_the_public_model_for_aliases() {
+        let mut alias_binding = binding(
+            Upstream::Tokenhub,
+            "hy4-flash",
+            Dialect::OpenAiChatCompletions,
+        );
+        alias_binding.public_model = "viv-fast".to_owned();
+        alias_binding.model = "viv-fast".to_owned();
+
+        let request = chat_request(json!({
+            "model": "viv-fast",
+            "messages": [{"role": "user", "content": "hello"}],
+            "n": 2
+        }));
+        let error = Hy4FlashProfile
+            .to_openai_chat_request(&request, &alias_binding)
+            .expect_err("multiple candidates with thinking enabled are rejected");
+        assert_eq!(
+            error,
+            ModelProfileError::InvalidRequest {
+                message: "viv-fast requires n = 1 when thinking is enabled".to_owned(),
+                param: Some("n".to_owned()),
+            }
         );
 
-        assert!(validate_request_body_size(MAX_REQUEST_BODY_BYTES + 1).is_err());
-        assert!(validate_request_body_size(MAX_REQUEST_BODY_BYTES).is_ok());
+        let request = chat_request(json!({
+            "model": "viv-fast",
+            "messages": [{"role": "user", "content": "hello"}],
+            "thinking": {"type": "auto"},
+            "n": 2
+        }));
+        let error = Hy4FlashProfile
+            .to_openai_chat_request(&request, &alias_binding)
+            .expect_err("unsupported thinking mode is rejected");
+        assert_eq!(
+            error,
+            ModelProfileError::UnsupportedCapability {
+                message: "viv-fast does not support thinking.type `auto`".to_owned(),
+                param: Some("thinking.type".to_owned()),
+            }
+        );
+
+        assert!(
+            validate_request_body_size(MAX_REQUEST_BODY_BYTES + 1, "viv-fast")
+                .expect_err("over-limit body is rejected")
+                .to_string()
+                .starts_with("viv-fast ")
+        );
     }
 
     #[test]
