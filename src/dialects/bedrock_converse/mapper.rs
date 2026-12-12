@@ -1786,6 +1786,44 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn unified_converse_groups_chat_tool_results_without_merging_turns() {
+        use crate::api::chat_completions::request_from_value;
+
+        let request = request_from_value(&json!({
+            "messages": [
+                {"role":"user","content":"go"},
+                {"role":"assistant","tool_calls":[
+                    {"id":"c1","function":{"name":"lookup","arguments":"{}"}},
+                    {"id":"c2","function":{"name":"lookup","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"c2","content":"r2"},
+                {"role":"tool","tool_call_id":"c1","content":"r1"},
+                {"role":"assistant","tool_calls":[
+                    {"id":"c3","function":{"name":"lookup","arguments":"{}"}},
+                    {"id":"c4","function":{"name":"lookup","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"c3","content":"r3"},
+                {"role":"tool","tool_call_id":"c4","content":"r4"}
+            ]
+        }))
+        .expect("parse Chat request");
+
+        let messages = unified_to_converse_request(&request)
+            .expect("Converse")
+            .messages;
+        assert_eq!(messages.len(), 5);
+        for (index, expected) in [(2, ["c2", "c1"]), (4, ["c3", "c4"])] {
+            let message = &messages[index];
+            assert_eq!(*message.role(), ConversationRole::User);
+            assert!(matches!(
+                message.content(),
+                [ContentBlock::ToolResult(first), ContentBlock::ToolResult(second)]
+                    if [first.tool_use_id.as_str(), second.tool_use_id.as_str()] == expected
+            ));
+        }
+    }
+
     /// Parallel tool calls from a Responses request must be answered by a single
     /// user message. Anthropic rejects a turn whose `tool_use` blocks are not all
     /// answered by the next message, so splitting the results would fail upstream.

@@ -162,6 +162,7 @@ pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
         model: value_string(value, "model").unwrap_or_default(),
         ..Default::default()
     };
+    let mut tool_turn = None;
     for (index, message) in value["messages"]
         .as_array()
         .ok_or("messages is required")?
@@ -171,22 +172,30 @@ pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
         let role = parse_role(message["role"].as_str().ok_or("message requires role")?)?;
         let message_cache = chat_cache_control(message);
         if role == UnifiedRole::Tool {
-            request.input.push(UnifiedInputItem::new(
-                UnifiedInputItemKind::FunctionCallOutput {
-                    call_id: value_string(message, "tool_call_id")
-                        .filter(|id| !id.trim().is_empty())
-                        .ok_or("tool_call_id is required for tool messages")?,
-                    output: if let Some(text) = message["content"].as_str() {
-                        UnifiedToolOutput::Text(text.into())
-                    } else {
-                        UnifiedToolOutput::Content(parse_content(&message["content"])?)
-                    },
-                    is_error: None,
-                    cache_control: message_cache,
+            // Chat sends one tool message per result; adjacent results answer
+            // the same assistant turn when encoded as a single user message.
+            let boundary = tool_turn.get_or_insert_with(|| UnifiedMessageBoundary {
+                message_id: format!("message-{index}"),
+                role: UnifiedRole::User,
+                block_index: None,
+            });
+            let mut item = UnifiedInputItem::new(UnifiedInputItemKind::FunctionCallOutput {
+                call_id: value_string(message, "tool_call_id")
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or("tool_call_id is required for tool messages")?,
+                output: if let Some(text) = message["content"].as_str() {
+                    UnifiedToolOutput::Text(text.into())
+                } else {
+                    UnifiedToolOutput::Content(parse_content(&message["content"])?)
                 },
-            ));
+                is_error: None,
+                cache_control: message_cache,
+            });
+            item.message = Some(boundary.clone());
+            request.input.push(item);
             continue;
         }
+        tool_turn = None;
         let boundary = UnifiedMessageBoundary {
             message_id: format!("message-{index}"),
             role,

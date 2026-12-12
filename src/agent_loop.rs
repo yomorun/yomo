@@ -23,7 +23,8 @@ use crate::provider::{
 };
 use crate::provider::{
     UnifiedContentDelta, UnifiedEventKind, UnifiedInputItem, UnifiedInputItemKind,
-    UnifiedOutputItemKind, UnifiedRequest, UnifiedToolOutput, UnifiedUsageUpdate, apply_event,
+    UnifiedMessageBoundary, UnifiedOutputItemKind, UnifiedRequest, UnifiedRole, UnifiedToolOutput,
+    UnifiedUsageUpdate, apply_event,
 };
 use crate::trace::record_usage_attributes;
 use crate::usage_handler::{
@@ -339,7 +340,7 @@ where
         let next_messages = async {
             let mut next_messages = Vec::new();
             next_messages.extend(response_input_items(&response));
-            next_messages.extend(
+            next_messages.extend(tool_results_to_input(
                 invoke_server_tools::<M>(
                     &request_id,
                     &server_calls,
@@ -350,10 +351,9 @@ where
                 )
                 .instrument(tool_calls_span)
                 .await?
-                .0
-                .into_iter()
-                .map(tool_message_to_input),
-            );
+                .0,
+                call_count,
+            ));
             Ok::<Vec<UnifiedInputItem>, ProviderError>(next_messages)
         }
         .instrument(llm_chat_span)
@@ -683,7 +683,7 @@ where
             for event in tool_events {
                 yield event;
             }
-            tool_messages.extend(tool_messages_from_invoker.into_iter().map(tool_message_to_input));
+            tool_messages.extend(tool_results_to_input(tool_messages_from_invoker, loop_state.call_count));
             request.input.extend(tool_messages);
         }
         let total_usage = aggregate_endpoint_usages(&loop_state.round_usages);
@@ -898,16 +898,29 @@ fn response_input_items(response: &UnifiedResponse) -> Vec<UnifiedInputItem> {
         .collect()
 }
 
-fn tool_message_to_input(message: Message) -> UnifiedInputItem {
-    let output = match message.content {
-        Content::Text(text) => UnifiedToolOutput::Text(text),
-        Content::Parts(parts) => UnifiedToolOutput::Json(json!(parts)),
+/// The results of one server-tool batch answer a single assistant turn.
+fn tool_results_to_input(
+    messages: Vec<Message>,
+    round: usize,
+) -> impl Iterator<Item = UnifiedInputItem> {
+    let boundary = UnifiedMessageBoundary {
+        message_id: format!("agent-tool-results-{round}"),
+        role: UnifiedRole::User,
+        block_index: None,
     };
-    UnifiedInputItem::new(UnifiedInputItemKind::FunctionCallOutput {
-        call_id: message.tool_call_id.unwrap_or_default(),
-        output,
-        is_error: None,
-        cache_control: None,
+    messages.into_iter().map(move |message| {
+        let output = match message.content {
+            Content::Text(text) => UnifiedToolOutput::Text(text),
+            Content::Parts(parts) => UnifiedToolOutput::Json(json!(parts)),
+        };
+        let mut item = UnifiedInputItem::new(UnifiedInputItemKind::FunctionCallOutput {
+            call_id: message.tool_call_id.unwrap_or_default(),
+            output,
+            is_error: None,
+            cache_control: None,
+        });
+        item.message = Some(boundary.clone());
+        item
     })
 }
 
@@ -1286,15 +1299,15 @@ mod tests {
     use super::response_tool_calls;
     use super::{
         AgentLoopConfig, AgentLoopResult, compose_assistant_tool_call_content,
-        resolve_round_request_id, resolve_tool_call_name, run_agent_loop,
+        resolve_round_request_id, resolve_tool_call_name, run_agent_loop, tool_results_to_input,
     };
     use crate::openai_types::{
         ChatCompletionRequest, Content, Message, Role, Usage as OpenAIUsage,
     };
     use crate::provider::{Provider, ProviderError, UnifiedEvent, UnifiedResponse};
     use crate::provider::{
-        UnifiedContentDelta, UnifiedEventKind, UnifiedItemDelta, UnifiedOutputItem,
-        UnifiedOutputItemKind, UnifiedRequest, UnifiedUsageUpdate,
+        UnifiedContentDelta, UnifiedEventKind, UnifiedInputItemKind, UnifiedItemDelta,
+        UnifiedOutputItem, UnifiedOutputItemKind, UnifiedRequest, UnifiedRole, UnifiedUsageUpdate,
     };
     use crate::tool_invoker::ToolInvoker;
     use crate::types::{RequestHeaders, ToolRequest, ToolResponse};
@@ -1302,6 +1315,39 @@ mod tests {
     use crate::usage_types::{
         GenerateContentUsage, MessagesCacheCreation, MessagesServerToolUse, MessagesUsage,
     };
+
+    #[test]
+    fn server_tool_results_share_a_user_boundary_only_within_the_same_round() {
+        let tool_result = |id: &str| Message {
+            role: Role::Tool,
+            content: Content::Text(format!("result for {id}")),
+            reasoning_content: None,
+            reasoning_blocks: None,
+            cache_control: None,
+            tool_call_id: Some(id.into()),
+            tool_calls: None,
+        };
+        let first_round: Vec<_> =
+            tool_results_to_input(vec![tool_result("c1"), tool_result("c2")], 1).collect();
+        let second_round: Vec<_> =
+            tool_results_to_input(vec![tool_result("c3"), tool_result("c4")], 2).collect();
+        for (batch, ids) in [(&first_round, ["c1", "c2"]), (&second_round, ["c3", "c4"])] {
+            let [first, second] = batch.as_slice() else {
+                panic!("expected two outputs: {batch:?}");
+            };
+            assert_eq!(first.message, second.message);
+            assert_eq!(
+                first.message.as_ref().map(|boundary| boundary.role),
+                Some(UnifiedRole::User)
+            );
+            for (item, id) in batch.iter().zip(ids) {
+                assert!(matches!(
+                    &item.kind, UnifiedInputItemKind::FunctionCallOutput { call_id, .. } if call_id == id
+                ));
+            }
+        }
+        assert_ne!(first_round[0].message, second_round[0].message);
+    }
 
     #[test]
     fn terminal_snapshots_supply_usage_without_suppressing_empty_completion() {
