@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 
+use crate::openai_http_mapping::{empty_usage, map_usage_to_openai};
 use crate::openai_responses_types::{
     ResponsesFunctionCallItem, ResponsesOutputItem, ResponsesStreamEvent,
 };
@@ -23,6 +24,7 @@ use crate::provider::{
     UnifiedResponseStatus, UnifiedSourceProtocol,
 };
 use crate::provider::{UnifiedEvent, UnifiedResponse};
+use crate::usage_handler::EndpointUsage;
 use std::collections::HashMap;
 
 /// API request parse failure (HTTP 400).
@@ -924,6 +926,17 @@ pub fn response_from_value(value: &Value) -> Result<UnifiedResponse, String> {
 // serialize
 // ---------------------------------------------------------------------------
 
+fn serialize_usage(usage: &EndpointUsage) -> Value {
+    let openai = map_usage_to_openai(usage);
+    json!({
+        "input_tokens": openai.prompt_tokens,
+        "input_tokens_details": {"cached_tokens": openai.prompt_tokens_details.map_or(0, |details| details.cached_tokens)},
+        "output_tokens": openai.completion_tokens,
+        "output_tokens_details": {"reasoning_tokens": openai.completion_tokens_details.map_or(0, |details| details.reasoning_tokens)},
+        "total_tokens": openai.total_tokens,
+    })
+}
+
 /// IR unified response -> Responses response object.
 pub fn serialize_non_stream(response: &UnifiedResponse) -> Value {
     let mut output = Vec::new();
@@ -948,22 +961,10 @@ pub fn serialize_non_stream(response: &UnifiedResponse) -> Value {
     } else {
         ("completed", None)
     };
-    let usage_json = response
+    let usage = response
         .usage
         .as_ref()
-        .map(crate::openai_http_mapping::map_usage_to_openai)
-        .unwrap_or_else(|| {
-            crate::openai_http_mapping::map_usage_to_openai(
-                &crate::openai_http_mapping::empty_usage(),
-            )
-        });
-    let usage = json!({
-        "input_tokens": usage_json.prompt_tokens,
-        "input_tokens_details": {"cached_tokens": 0},
-        "output_tokens": usage_json.completion_tokens,
-        "output_tokens_details": {"reasoning_tokens": 0},
-        "total_tokens": usage_json.total_tokens,
-    });
+        .map_or_else(|| serialize_usage(&empty_usage()), serialize_usage);
 
     let created_at = response
         .created_at
@@ -1466,14 +1467,7 @@ impl ResponsesSseState {
                 self.complete_function_call(item, &mut frames);
             }
             UnifiedEventKind::Usage { usage, .. } => {
-                let openai = crate::openai_http_mapping::map_usage_to_openai(usage);
-                self.usage = Some(json!({
-                    "input_tokens": openai.prompt_tokens,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens": openai.completion_tokens,
-                    "output_tokens_details": {"reasoning_tokens": 0},
-                    "total_tokens": openai.total_tokens,
-                }));
+                self.usage = Some(serialize_usage(usage));
             }
             UnifiedEventKind::OutputItemDone { item }
                 if matches!(item.kind, UnifiedOutputItemKind::Message { .. }) =>
@@ -2398,7 +2392,97 @@ mod tests {
         assert_eq!(output[1]["content"][0]["text"], "done");
         assert_eq!(output[2]["type"], "function_call");
         assert_eq!(output[2]["call_id"], "call_1");
-        assert_eq!(value["usage"]["input_tokens"], 10);
+        assert_eq!(
+            value["usage"],
+            json!({
+                "input_tokens": 10,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 5,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 15,
+            })
+        );
+    }
+
+    #[test]
+    fn non_stream_preserves_reported_responses_usage_details() {
+        let usage = json!({
+            "input_tokens": 18,
+            "input_tokens_details": {"cached_tokens": 7},
+            "output_tokens": 9,
+            "output_tokens_details": {"reasoning_tokens": 4},
+            "total_tokens": 27,
+        });
+        let response = response_from_value(&json!({
+            "id": "resp_usage", "model": "m", "status": "completed", "output": [],
+            "usage": usage,
+        }))
+        .expect("parse upstream response");
+
+        assert_eq!(serialize_non_stream(&response)["usage"], usage);
+    }
+
+    #[test]
+    fn stream_terminal_frames_preserve_usage_details_from_chat() {
+        let usage = EndpointUsage::from_endpoint_payload(
+            "/chat/completions",
+            json!({
+                "prompt_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 8},
+                "completion_tokens": 10,
+                "completion_tokens_details": {"reasoning_tokens": 3},
+                "total_tokens": 30,
+            }),
+        )
+        .expect("parse Chat usage");
+        let usage_event = UnifiedEvent::new(UnifiedEventKind::Usage {
+            usage,
+            update: UnifiedUsageUpdate::Snapshot,
+            source_usage: None,
+        });
+
+        for (terminal, event_type) in [
+            (completed("stop"), "response.completed"),
+            (completed("length"), "response.incomplete"),
+        ] {
+            let mut state = ResponsesSseState::new();
+            state.on_event(&created("resp_usage", "m"));
+            state.on_event(&usage_event);
+            let frames = state.on_event(&terminal);
+            let frame = frame_data(frames.last().expect("terminal frame"));
+            assert_eq!(frame["type"], event_type);
+            assert_eq!(
+                frame["response"]["usage"],
+                json!({
+                    "input_tokens": 20,
+                    "input_tokens_details": {"cached_tokens": 8},
+                    "output_tokens": 10,
+                    "output_tokens_details": {"reasoning_tokens": 3},
+                    "total_tokens": 30,
+                }),
+                "{event_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_fallback_does_not_change_the_existing_response_shapes() {
+        let response = UnifiedResponse::new("resp_no_usage".into(), "m".into());
+        assert_eq!(
+            serialize_non_stream(&response)["usage"],
+            json!({
+                "input_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 0,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 0,
+            })
+        );
+        let mut state = ResponsesSseState::new();
+        state.on_event(&created("resp_no_usage", "m"));
+        let frames = state.on_event(&completed("stop"));
+        let frame = frame_data(frames.last().expect("terminal frame"));
+        assert_eq!(frame["response"].get("usage"), Some(&Value::Null));
     }
 
     /// golden: stream events -> SSE frame sequence (created -> item.added -> text delta -> completed).
@@ -2407,14 +2491,19 @@ mod tests {
         let mut state = ResponsesSseState::new();
         let mut frames = Vec::new();
         let events = vec![
-            created("resp_1","gpt-5.3-codex"),message("msg_1",false),text("msg_1","he",false),text("msg_1","llo",false),message("msg_1",true),
+            created("resp_1", "gpt-5.3-codex"),
+            message("msg_1", false),
+            text("msg_1", "he", false),
+            text("msg_1", "llo", false),
+            message("msg_1", true),
             UnifiedEvent::new(UnifiedEventKind::Usage {
-                usage: crate::usage_handler::EndpointUsage::from_endpoint_payload(
+                usage: EndpointUsage::from_endpoint_payload(
                     "/chat/completions",
-                    serde_json::json!({"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}),
+                    json!({"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}),
                 )
                 .expect("usage"),
-                update:UnifiedUsageUpdate::Snapshot,source_usage:None,
+                update: UnifiedUsageUpdate::Snapshot,
+                source_usage: None,
             }),
             completed("stop"),
         ];
@@ -2447,7 +2536,16 @@ mod tests {
             .iter()
             .find(|frame| frame.contains("response.completed"))
             .expect("completed frame");
-        assert!(completed_frame.contains("\"input_tokens\":1"));
+        assert_eq!(
+            frame_data(completed_frame)["response"]["usage"],
+            json!({
+                "input_tokens": 1,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 2,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 3,
+            })
+        );
         assert!(joined.ends_with("\n\n"));
 
         // nothing emitted after completion
