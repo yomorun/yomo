@@ -28,22 +28,15 @@ and `dialect`, and returns `None` or a no-op when it does not handle the binding
 
 ## Reasoning effort policy
 
-Levels are ordered `none < minimal < low < medium < high < xhigh < max`.
-Normalization follows one rule:
+Preserve what the caller asked for: keep supported named levels unchanged and
+leave omitted effort unset. Translate only documented equivalent spellings.
+Return a parameter error for an unsupported named level instead of choosing a
+nearby level. Keep unclassified strings and numeric values for the upstream to
+validate when the target dialect can represent them.
 
-- A supported named level passes through unchanged.
-- Any other named level is rewritten to the nearest supported level.
-- Ties go to the higher level, so normalization never silently weakens reasoning
-  quality; the cost of a tie is at most one level.
-- Provider-specific strings and numeric values pass through unchanged for the
-  upstream to validate, unless the target dialect cannot represent them; in that
-  case report an error instead of guessing.
-- An omitted effort stays omitted; profiles never inject one.
-- A model that does not accept `reasoning_effort` at all reports an error
-  instead of being silently adjusted.
-
-Every rewrite is logged at `debug` with the model and the requested/forwarded
-values so cost or quality anomalies can be traced without changing the response.
+Hy4 Flash and GLM-5.3-Flash enforce this policy in their normal Chat Completions
+hooks. Some other profiles still use nearest-level normalization; consult each
+profile's header for its current behavior and binding scope.
 
 ## Thinking, sampling, and validation policy
 
@@ -51,12 +44,12 @@ values so cost or quality anomalies can be traced without changing the response.
   equivalent. For example, a mode that is unsupported but has a documented
   replacement may be converted; a mode with no equivalent must report an error.
 - Do not silently drop request semantics. When the target dialect or model
-  cannot represent a control, prefer a clear `InvalidRequest` or
-  `UnsupportedCapability` error over guessing.
-- Remove a sampling parameter only when the model documentation says it is
-  ignored, deprecated, or no longer supported. Log the removal at `debug`.
-- When thinking is active and a model requires a fixed sampling value, set that
-  value explicitly rather than forwarding an incompatible client value.
+  cannot represent an explicit control, return a clear `InvalidRequest` or
+  `UnsupportedCapability` error naming the parameter.
+- Omit a supplied sampling control only when it is documented to have no effect;
+  log the omission at `debug`. Reject explicit unsupported values.
+- Honor model-specific constraints without replacing an incompatible explicit
+  value. Leave omitted options unset unless the target requires an explicit value.
 - Validate model-specific conversation constraints (for example, a rejected
   prefill or an invalid tool choice) before encoding the upstream request.
 - Derive supported sets from the model's documentation; never infer a set from a
@@ -76,8 +69,8 @@ values so cost or quality anomalies can be traced without changing the response.
 4. **Implement the smallest hook.** Use `to_openai_chat_request`,
    `to_openai_responses_request`, `to_bedrock_converse_request`,
    `adapt_bedrock_request`, or `adapt_gemini_generate_content_request` as
-   appropriate. Models whose only behavior is effort normalization should use
-   the shared `EffortProfile` constant instead of duplicating conversion code.
+   appropriate. Reuse the default dialect converter and shared validation
+   helpers where possible.
 5. **Scope the binding.** Check `public_model`, `upstream`, and `dialect`; return
    `None`/no-op for foreign bindings so the default converter still works.
 6. **Register the exact public name** in `src/models/mod.rs`.
@@ -94,7 +87,7 @@ values so cost or quality anomalies can be traced without changing the response.
 //! Source: <https://official.example/model>
 //!
 //! Binding: <upstream> / <dialect>, exact public model `<model>`.
-//! Reasoning effort: <supported levels or "not documented">; <normalization>.
+//! Reasoning effort: <supported levels or "not documented">; <aliases and rejection rules>.
 //! Thinking: <supported modes and constraints>.
 //! Sampling: <supported/removed/forced values>.
 //! Other: <tool choice, prefill, output limits, media limits>.

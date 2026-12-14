@@ -6,11 +6,15 @@
 //! - <https://cloud.tencent.com/document/product/1823/133534>
 //! - <https://cloud.tencent.com/document/product/1823/135872>
 //!
-//! Binding: TokenHub / Chat Completions, exact public model `hy4-flash`.
-//! Reasoning effort: `high` (default) and `no_think`; other named levels
-//! normalize to `high`.
-//! Thinking: `enabled` or `disabled`; `adaptive` means the model default
-//! (enabled) and is dropped.
+//! Binding: TokenHub / Chat Completions deployment `hy4-flash`. Yomo registers
+//! this profile under the public model `hy4-flash`; aliases can register the
+//! same profile for that deployment.
+//! Reasoning effort: `high` (default) and `no_think` (`none` in the unified
+//! request). Other standard levels are rejected; omission keeps the upstream
+//! default.
+//! Thinking: `enabled` or `disabled`; bare `adaptive` means the model default
+//! (enabled) and is omitted. Adaptive thinking with extra controls, conflicting
+//! effort and thinking modes, and token budgets for disabled thinking are rejected.
 //! Sampling: TokenHub silently ignores `top_k`, so it is removed before
 //! forwarding; thinking-enabled requests require `n = 1`.
 //! Input: text, thinking history, and image parts (PNG/JPEG/WEBP/static GIF,
@@ -38,7 +42,7 @@ use crate::upstreams::Upstream;
 
 use super::profile_support::{
     drop_adaptive_thinking, is_chat_binding, preserve_raw_thinking, to_chat_request,
-    unsupported_capability,
+    unsupported_capability, validate_named_effort,
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 100_000_000;
@@ -54,10 +58,11 @@ const SUPPORTED_IMAGE_MIMES: &[&str] = &[
 ];
 const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 const SUPPORTED_IMAGE_DETAILS: &[&str] = &["auto", "low", "high"];
-/// Hy4 flash documents `high` and `no_think`; named levels normalize to `high`.
-const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[ReasoningEffortLevel::High];
+// `none` and the native `no_think` spelling both disable reasoning.
+const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] =
+    &[ReasoningEffortLevel::None, ReasoningEffortLevel::High];
 
-/// Hy4 flash profile for its exact public model name.
+/// Request profile for the `hy4-flash` TokenHub Chat Completions deployment.
 pub struct Hy4FlashProfile;
 
 impl ModelProfile for Hy4FlashProfile {
@@ -72,18 +77,35 @@ impl ModelProfile for Hy4FlashProfile {
             return Ok(None);
         }
 
-        // Client-facing diagnostics must name the model the caller routed to,
-        // not the upstream deployment this alias resolves to.
         let display_model = binding.public_model.as_str();
-        let mut normalized_request = request.clone();
-        normalized_request.options.reasoning_effort = normalize_effort(&normalized_request);
-        normalize_thinking(&mut normalized_request, display_model)?;
-        validate_request(&normalized_request, display_model)?;
+        validate_named_effort(
+            request.options.reasoning_effort.as_ref(),
+            SUPPORTED_EFFORTS,
+            display_model,
+        )?;
+        if let Some(fields) = request.options.thinking.as_ref().and_then(Value::as_object)
+            && fields.get("type").and_then(Value::as_str) == Some("adaptive")
+            && fields.len() > 1
+        {
+            return Err(unsupported_capability(
+                format!("{display_model} cannot represent extra controls with adaptive thinking"),
+                "thinking",
+            ));
+        }
 
-        let mut chat_request = to_chat_request(&normalized_request)?;
-        chat_request.reasoning_effort = normalized_request.options.reasoning_effort.clone();
-        preserve_raw_thinking(&normalized_request, &mut chat_request);
-        if chat_request.extra.remove("top_k").is_some() {
+        let mut request = request.clone();
+        drop_adaptive_thinking(&mut request);
+        validate_thinking(&request, display_model)?;
+        validate_request(&request, display_model)?;
+
+        let mut chat_request = to_chat_request(&request)?;
+        chat_request.reasoning_effort = match request.options.reasoning_effort.take() {
+            Some(effort) if effort.is_none() => Some(ReasoningEffort::from(NO_THINK_EFFORT)),
+            effort => effort,
+        };
+        preserve_raw_thinking(&request, &mut chat_request);
+        // The default Chat mapper can restore top_k from the original extensions.
+        if chat_request.extra.remove("top_k").is_some() || request.options.top_k.is_some() {
             debug!("hy4-flash profile: removed ignored top_k parameter");
         }
         validate_serialized_request_size(&chat_request, display_model)?;
@@ -91,33 +113,10 @@ impl ModelProfile for Hy4FlashProfile {
     }
 }
 
-fn normalize_effort(request: &UnifiedRequest) -> Option<ReasoningEffort> {
-    let effort = request.options.reasoning_effort.as_ref()?;
-    let forwarded = match effort {
-        ReasoningEffort::Named(ReasoningEffortLevel::None) => {
-            ReasoningEffort::Other(NO_THINK_EFFORT.to_owned())
-        }
-        ReasoningEffort::Named(level) if SUPPORTED_EFFORTS.contains(level) => effort.clone(),
-        ReasoningEffort::Named(_) => ReasoningEffort::Named(ReasoningEffortLevel::High),
-        ReasoningEffort::Other(_) | ReasoningEffort::Numeric(_) => effort.clone(),
-    };
-    if &forwarded != effort {
-        debug!(
-            "reasoning_effort normalized for model `{}`: {effort:?} -> {forwarded:?}",
-            request.model
-        );
-    }
-    Some(forwarded)
-}
-
-fn normalize_thinking(
-    request: &mut UnifiedRequest,
+fn validate_thinking(
+    request: &UnifiedRequest,
     display_model: &str,
 ) -> Result<(), ModelProfileError> {
-    // Adaptive means "let the provider decide", which is the Hy4 default
-    // (thinking enabled); the control has no separate wire representation.
-    drop_adaptive_thinking(request);
-
     let Some(thinking) = &request.options.thinking else {
         return Ok(());
     };
@@ -139,15 +138,37 @@ fn normalize_thinking(
             "thinking.type",
         ));
     }
-    if let Some(budget) = fields.get("budget_tokens")
-        && !budget.as_i64().is_some_and(|budget| budget > 0)
+    if let Some(effort) = &request.options.reasoning_effort
+        && (mode == "disabled") != effort_disables_thinking(effort)
     {
         return Err(ModelProfileError::InvalidRequest {
-            message: "thinking.budget_tokens must be a positive integer".to_owned(),
-            param: Some("thinking.budget_tokens".to_owned()),
+            message: format!(
+                "reasoning_effort conflicts with thinking.type `{mode}` for {display_model}"
+            ),
+            param: Some("reasoning_effort".to_owned()),
         });
     }
+    if let Some(budget) = fields.get("budget_tokens") {
+        if mode == "disabled" {
+            return Err(unsupported_capability(
+                format!(
+                    "{display_model} does not support a thinking budget when thinking is disabled"
+                ),
+                "thinking.budget_tokens",
+            ));
+        }
+        if !budget.as_i64().is_some_and(|budget| budget > 0) {
+            return Err(ModelProfileError::InvalidRequest {
+                message: "thinking.budget_tokens must be a positive integer".to_owned(),
+                param: Some("thinking.budget_tokens".to_owned()),
+            });
+        }
+    }
     Ok(())
+}
+
+fn effort_disables_thinking(effort: &ReasoningEffort) -> bool {
+    effort.is_none() || effort.as_str() == Some(NO_THINK_EFFORT)
 }
 
 fn validate_request(
@@ -174,15 +195,20 @@ fn validate_request(
         ));
     }
 
-    // Hy4 flash enables thinking by default; `disabled` is the only mode that
-    // permits multiple candidates.
+    // Hy4 Flash enables thinking by default. Either supported disabling
+    // control permits multiple candidates.
     let thinking_disabled = request
         .options
         .thinking
         .as_ref()
         .and_then(|thinking| thinking.get("type"))
         .and_then(Value::as_str)
-        == Some("disabled");
+        == Some("disabled")
+        || request
+            .options
+            .reasoning_effort
+            .as_ref()
+            .is_some_and(effort_disables_thinking);
     if !thinking_disabled && request.options.n.is_some_and(|n| n > 1) {
         return Err(ModelProfileError::InvalidRequest {
             message: format!("{display_model} requires n = 1 when thinking is enabled"),
@@ -437,13 +463,13 @@ mod tests {
     use crate::api;
     use crate::dialects::Dialect;
     use crate::models::{ModelProfile, ModelProfileError, ModelProfileRegistry};
-    use crate::provider::{ReasoningEffortLevel, UnifiedSourceProtocol};
+    use crate::provider::UnifiedSourceProtocol;
     use crate::serve_config::ModelBinding;
-    use crate::upstreams::Upstream;
+    use crate::upstreams::{Upstream, tokenhub::encode_chat_reasoning};
 
     use super::{
         Hy4FlashProfile, MAX_IMAGE_BYTES, MAX_IMAGES_PER_REQUEST, MAX_REQUEST_BODY_BYTES,
-        SUPPORTED_EFFORTS, validate_request_body_size,
+        validate_request_body_size,
     };
 
     fn binding(upstream: Upstream, upstream_model: &str, dialect: Dialect) -> ModelBinding {
@@ -461,30 +487,6 @@ mod tests {
     fn chat_request(body: serde_json::Value) -> crate::provider::UnifiedRequest {
         api::request_from_value(&body, UnifiedSourceProtocol::ChatCompletions)
             .expect("parse Chat request")
-    }
-
-    fn converted_effort(input: &str) -> Option<String> {
-        let request = chat_request(json!({
-            "model": "hy4-flash",
-            "messages": [{"role": "user", "content": "hello"}],
-            "reasoning_effort": input
-        }));
-        let converted = Hy4FlashProfile
-            .to_openai_chat_request(
-                &request,
-                &binding(
-                    Upstream::Tokenhub,
-                    "hy4-flash",
-                    Dialect::OpenAiChatCompletions,
-                ),
-            )
-            .expect("convert request")
-            .expect("profile handles Chat");
-        converted
-            .reasoning_effort
-            .as_ref()
-            .and_then(|effort| effort.as_str())
-            .map(str::to_owned)
     }
 
     #[test]
@@ -507,42 +509,6 @@ mod tests {
             .expect("convert registered request")
             .expect("registered profile handles Chat");
         assert_eq!(converted.model, "hy4-flash");
-    }
-
-    #[test]
-    fn normalizes_documented_reasoning_effort_levels() {
-        for (input, expected) in [
-            ("high", "high"),
-            ("low", "high"),
-            ("medium", "high"),
-            ("max", "high"),
-            ("none", "no_think"),
-            ("no_think", "no_think"),
-            ("vendor-specific", "vendor-specific"),
-        ] {
-            assert_eq!(
-                converted_effort(input).as_deref(),
-                Some(expected),
-                "reasoning_effort={input}"
-            );
-        }
-
-        let request = chat_request(json!({
-            "model": "hy4-flash",
-            "messages": [{"role": "user", "content": "hello"}]
-        }));
-        let converted = Hy4FlashProfile
-            .to_openai_chat_request(
-                &request,
-                &binding(
-                    Upstream::Tokenhub,
-                    "hy4-flash",
-                    Dialect::OpenAiChatCompletions,
-                ),
-            )
-            .expect("convert request")
-            .expect("profile handles Chat");
-        assert!(converted.reasoning_effort.is_none());
     }
 
     #[test]
@@ -975,6 +941,173 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unsupported_named_efforts_and_names_the_public_alias() {
+        let mut binding = binding(
+            Upstream::Tokenhub,
+            "hy4-flash",
+            Dialect::OpenAiChatCompletions,
+        );
+        binding.public_model = "public-alias".to_owned();
+        for effort in ["minimal", "low", "medium", "xhigh", "max"] {
+            let request = chat_request(json!({
+                "model": "public-alias",
+                "messages": [{"role": "user", "content": "hello"}],
+                "reasoning_effort": effort
+            }));
+            let error = Hy4FlashProfile
+                .to_openai_chat_request(&request, &binding)
+                .expect_err("unsupported effort must not be replaced");
+            assert_eq!(
+                error,
+                ModelProfileError::UnsupportedCapability {
+                    message: format!(
+                        "public-alias does not support reasoning_effort `{effort}`; supported levels: none, high"
+                    ),
+                    param: Some("reasoning_effort".to_owned()),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn registered_profile_preserves_effective_chat_controls() {
+        let profile = ModelProfileRegistry::new().resolve("hy4-flash");
+        let binding = binding(
+            Upstream::Tokenhub,
+            "hy4-flash",
+            Dialect::OpenAiChatCompletions,
+        );
+        for (input, expected) in [
+            (None, None),
+            (Some(json!("high")), Some(json!("high"))),
+            (Some(json!("none")), Some(json!("no_think"))),
+            (Some(json!("no_think")), Some(json!("no_think"))),
+            (Some(json!("vendor-level")), Some(json!("vendor-level"))),
+            (Some(json!(7)), Some(json!(7))),
+        ] {
+            let request = chat_request(json!({
+                "model": "hy4-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+                "reasoning_effort": input,
+                "thinking": {"type": "adaptive"},
+                "temperature": 0.5,
+                "top_k": 32,
+                "provider_flag": true
+            }));
+            let converted = profile
+                .to_openai_chat_request(&request, &binding)
+                .expect("registered profile converts")
+                .expect("Hy4 binding matches");
+            let body = serde_json::to_value(converted).expect("serialize outgoing request");
+            assert_eq!(body.get("reasoning_effort"), expected.as_ref());
+            assert!(
+                !body
+                    .as_object()
+                    .expect("request object")
+                    .contains_key("top_k")
+            );
+            assert!(body.get("thinking").is_none());
+            assert_eq!(body["temperature"], 0.5);
+            assert_eq!(body["provider_flag"], true);
+        }
+    }
+
+    #[test]
+    fn rejects_hy4_controls_that_would_conflict_or_be_discarded() {
+        let binding = binding(
+            Upstream::Tokenhub,
+            "hy4-flash",
+            Dialect::OpenAiChatCompletions,
+        );
+        let profile = ModelProfileRegistry::new().resolve(&binding.public_model);
+        for (mode, effort, budget, param) in [
+            ("disabled", json!("high"), None, "reasoning_effort"),
+            ("disabled", json!("vendor"), None, "reasoning_effort"),
+            ("disabled", json!(7), None, "reasoning_effort"),
+            ("enabled", json!("none"), None, "reasoning_effort"),
+            ("enabled", json!("no_think"), None, "reasoning_effort"),
+            (
+                "disabled",
+                json!(null),
+                Some(2048),
+                "thinking.budget_tokens",
+            ),
+        ] {
+            let mut thinking = json!({"type": mode});
+            if let Some(budget) = budget {
+                thinking["budget_tokens"] = json!(budget);
+            }
+            let request = chat_request(json!({
+                "model":"hy4-flash",
+                "messages":[{"role":"user", "content":"hello"}],
+                "thinking":thinking,
+                "reasoning_effort":effort
+            }));
+            let error = profile
+                .to_openai_chat_request(&request, &binding)
+                .expect_err("conflicting controls must not be silently discarded");
+            assert!(
+                matches!(&error, ModelProfileError::UnsupportedCapability { param: Some(field), .. }
+                    | ModelProfileError::InvalidRequest { param: Some(field), .. } if field == param),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_disabled_thinking_with_either_effort_spelling() {
+        let binding = binding(
+            Upstream::Tokenhub,
+            "hy4-flash",
+            Dialect::OpenAiChatCompletions,
+        );
+        let profile = ModelProfileRegistry::new().resolve(&binding.public_model);
+        for effort in ["none", "no_think"] {
+            for thinking in [None, Some(json!({"type":"disabled"}))] {
+                let request = chat_request(json!({
+                    "model":"hy4-flash",
+                    "messages":[{"role":"user", "content":"hello"}],
+                    "thinking":thinking,
+                    "reasoning_effort":effort,
+                    "n":2
+                }));
+                let mut converted = profile
+                    .to_openai_chat_request(&request, &binding)
+                    .expect("disabled thinking permits multiple candidates")
+                    .expect("profile handles binding");
+                converted.normalize_reasoning_compat_fields();
+                let mut body = serde_json::to_value(converted).expect("serialize outgoing request");
+                encode_chat_reasoning(&mut body);
+                assert_eq!(body.get("thinking"), thinking.as_ref());
+                let expected_effort = thinking.is_none().then(|| json!("no_think"));
+                assert_eq!(body.get("reasoning_effort"), expected_effort.as_ref());
+                assert_eq!(body["n"], 2);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_adaptive_thinking_with_extra_controls() {
+        let binding = binding(
+            Upstream::Tokenhub,
+            "hy4-flash",
+            Dialect::OpenAiChatCompletions,
+        );
+        let request = chat_request(json!({
+            "model": "hy4-flash",
+            "messages": [{"role": "user", "content": "hello"}],
+            "thinking": {"type": "adaptive", "budget_tokens": 2048}
+        }));
+        let error = ModelProfileRegistry::new()
+            .resolve(&binding.public_model)
+            .to_openai_chat_request(&request, &binding)
+            .expect_err("budget cannot be preserved in adaptive mode");
+        assert!(
+            matches!(error, ModelProfileError::UnsupportedCapability { param: Some(param), .. } if param == "thinking")
+        );
+    }
+
+    #[test]
     fn ignores_foreign_bindings() {
         let request = chat_request(json!({
             "model": "hy4-flash",
@@ -996,6 +1129,5 @@ mod tests {
                     .is_none()
             );
         }
-        assert_eq!(SUPPORTED_EFFORTS, &[ReasoningEffortLevel::High]);
     }
 }

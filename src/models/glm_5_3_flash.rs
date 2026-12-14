@@ -2,10 +2,12 @@
 //!
 //! Source: <https://cloud.tencent.com/document/product/1823/132061>
 //!
-//! Binding: TokenHub / Chat Completions.
-//! Reasoning effort: low, high, max.
-//! Thinking: always on; only `enabled` is accepted.
-//! Sampling: top-k is removed before forwarding.
+//! Binding: TokenHub / Chat Completions deployment `glm-5.3-flash`, registered
+//! under the exact public model `glm-5.3-flash`.
+//! Reasoning effort: `low`, `high`, and `max`; other standard levels are rejected.
+//! Thinking: always on; `enabled` is the only accepted type, and
+//! `clear_thinking` is the only supported optional control.
+//! Sampling: explicit `top_k` is rejected.
 //! Input: text, image, video, and file parts with documented MIME/extension limits.
 //! Output: capped at 131,072 tokens; request bodies capped at 100 MB.
 
@@ -13,7 +15,6 @@ use std::io::{self, Write};
 
 use serde_json::{Value, json};
 
-use crate::dialects::Dialect;
 use crate::dialects::openai_chat_completions::mapper::request_to_chat;
 use crate::models::{ModelProfile, ModelProfileError, from_dialect_conversion_error};
 use crate::openai_types::{ChatCompletionRequest, ThinkingConfig, ThinkingType};
@@ -25,7 +26,7 @@ use crate::provider::{
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
-use super::profile_support::supported_effort;
+use super::profile_support::{is_chat_binding, validate_named_effort};
 
 // This profile follows Tencent Cloud's GLM guide for the TokenHub Chat route:
 // https://cloud.tencent.com/document/product/1823/132061#62f5454e-cb70-4280-8c28-5a4b6a2f181b
@@ -71,45 +72,63 @@ impl ModelProfile for Glm53FlashProfile {
         request: &UnifiedRequest,
         binding: &ModelBinding,
     ) -> Result<Option<ChatCompletionRequest>, ModelProfileError> {
-        // The referenced GLM guide describes TokenHub's endpoint. Do not apply
-        // those endpoint-specific rules to an Ark or other binding with this name.
-        if binding.upstream != Upstream::Tokenhub
-            || binding.dialect != Some(Dialect::OpenAiChatCompletions)
+        if !is_chat_binding(binding, Upstream::Tokenhub)
+            || !binding.upstream_model.eq_ignore_ascii_case("glm-5.3-flash")
         {
             return Ok(None);
         }
-
-        let mut normalized_request = request.clone();
-        normalize_glm_options(&mut normalized_request)?;
-        validate_request(&normalized_request)?;
-        let clear_thinking = clear_thinking_requested(&normalized_request);
-        if let Some(instructions) = &mut normalized_request.instructions {
-            normalize_items(instructions, clear_thinking)?;
+        let display_model = binding.public_model.as_str();
+        validate_named_effort(
+            request.options.reasoning_effort.as_ref(),
+            SUPPORTED_EFFORTS,
+            display_model,
+        )?;
+        if request.options.top_k.is_some()
+            || request
+                .source_extensions
+                .as_ref()
+                .and_then(|extra| extra.fields.get("top_k"))
+                .is_some_and(|value| !value.is_null())
+        {
+            return Err(unsupported_capability(
+                format!("{display_model} does not support top_k"),
+                "top_k",
+            ));
         }
-        normalize_items(&mut normalized_request.input, clear_thinking)?;
-        let thinking = normalized_request.options.thinking.take();
-
-        let mut chat_request =
-            request_to_chat(&normalized_request).map_err(from_dialect_conversion_error)?;
-        if let Some(Value::Object(fields)) = thinking {
-            if fields.get("type").and_then(Value::as_str) == Some("enabled") {
-                chat_request.thinking = Some(ThinkingConfig {
-                    kind: ThinkingType::Enabled,
-                    budget_tokens: None,
-                    clear_thinking: fields.get("clear_thinking").and_then(Value::as_bool),
-                });
-            } else {
-                chat_request
-                    .extra
-                    .insert("thinking".to_owned(), Value::Object(fields));
-            }
-        }
-        // Chat sources keep `top_k` as a source extension and the conversion
-        // merges it back, so remove it explicitly for this model.
-        chat_request.extra.remove("top_k");
-        validate_serialized_request_size(&chat_request)?;
-        Ok(Some(chat_request))
+        validate_thinking(request, display_model)?;
+        validate_request(request)?;
+        encode_chat_request(request.clone()).map(Some)
     }
+}
+
+fn encode_chat_request(
+    mut request: UnifiedRequest,
+) -> Result<ChatCompletionRequest, ModelProfileError> {
+    let clear_thinking = clear_thinking_requested(&request);
+    if let Some(instructions) = &mut request.instructions {
+        normalize_items(instructions, clear_thinking)?;
+    }
+    normalize_items(&mut request.input, clear_thinking)?;
+    let thinking = request.options.thinking.take();
+
+    let mut chat_request = request_to_chat(&request).map_err(from_dialect_conversion_error)?;
+    if let Some(Value::Object(fields)) = thinking {
+        if fields.contains_key("type") {
+            chat_request.thinking = Some(ThinkingConfig {
+                kind: ThinkingType::Enabled,
+                budget_tokens: None,
+                clear_thinking: fields.get("clear_thinking").and_then(Value::as_bool),
+            });
+        } else {
+            chat_request
+                .extra
+                .insert("thinking".to_owned(), Value::Object(fields));
+        }
+    }
+    // A null top_k from the source extensions counts as omission.
+    chat_request.extra.remove("top_k");
+    validate_serialized_request_size(&chat_request)?;
+    Ok(chat_request)
 }
 
 fn validate_request(request: &UnifiedRequest) -> Result<(), ModelProfileError> {
@@ -148,13 +167,14 @@ fn validate_request(request: &UnifiedRequest) -> Result<(), ModelProfileError> {
     validate_items(&request.input, &mut input_modality)
 }
 
-fn normalize_glm_options(request: &mut UnifiedRequest) -> Result<(), ModelProfileError> {
-    request.options.reasoning_effort = supported_effort(request, SUPPORTED_EFFORTS);
-
-    let Some(thinking) = request.options.thinking.take() else {
+fn validate_thinking(
+    request: &UnifiedRequest,
+    display_model: &str,
+) -> Result<(), ModelProfileError> {
+    let Some(thinking) = &request.options.thinking else {
         return Ok(());
     };
-    let Value::Object(mut fields) = thinking else {
+    let Value::Object(fields) = thinking else {
         return Err(ModelProfileError::InvalidRequest {
             message: "thinking must be an object".to_owned(),
             param: Some("thinking".to_owned()),
@@ -166,26 +186,36 @@ fn normalize_glm_options(request: &mut UnifiedRequest) -> Result<(), ModelProfil
         Some(Value::String(value)) if value == "enabled" => {}
         Some(Value::String(value)) => {
             return Err(unsupported_capability(
-                format!("glm-5.3-flash does not support thinking.type `{value}`"),
+                format!("{display_model} does not support thinking.type `{value}`"),
                 "thinking.type",
             ));
         }
         Some(_) => {
             return Err(unsupported_capability(
-                "glm-5.3-flash requires thinking.type to be `enabled` when specified",
+                format!("{display_model} requires thinking.type to be `enabled` when specified"),
                 "thinking.type",
             ));
         }
     }
 
-    // Optional provider-specific thinking extensions have no GLM mapping.
-    // Keep only the supported controls; an invalid optional clear flag is ignored.
-    fields.retain(|key, value| match key.as_str() {
-        "type" => true,
-        "clear_thinking" => value.is_boolean(),
-        _ => false,
-    });
-    request.options.thinking = (!fields.is_empty()).then_some(Value::Object(fields));
+    for (key, value) in fields {
+        match key.as_str() {
+            "type" => {}
+            "clear_thinking" if value.is_boolean() => {}
+            "clear_thinking" => {
+                return Err(ModelProfileError::InvalidRequest {
+                    message: "thinking.clear_thinking must be a boolean".to_owned(),
+                    param: Some("thinking.clear_thinking".to_owned()),
+                });
+            }
+            _ => {
+                return Err(unsupported_capability(
+                    format!("{display_model} cannot represent this thinking control"),
+                    &format!("thinking.{key}"),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -691,8 +721,8 @@ mod tests {
     use crate::api;
     use crate::dialects::Dialect;
     use crate::models::{ModelProfile, ModelProfileError, ModelProfileRegistry};
-    use crate::openai_types::{Content, ContentPart, ThinkingType};
-    use crate::provider::{ReasoningEffort, UnifiedSourceProtocol};
+    use crate::openai_types::{ChatCompletionRequest, Content, ContentPart};
+    use crate::provider::{UnifiedRequest, UnifiedSourceProtocol};
     use crate::serve_config::ModelBinding;
     use crate::upstreams::Upstream;
 
@@ -708,36 +738,45 @@ mod tests {
         }
     }
 
-    fn chat_request(value: &Value) -> crate::provider::UnifiedRequest {
+    fn chat_request(value: &Value) -> UnifiedRequest {
         api::request_from_value(value, UnifiedSourceProtocol::ChatCompletions)
             .expect("parse Chat Completions request")
     }
 
-    fn convert(
-        value: &Value,
-    ) -> Result<Option<crate::openai_types::ChatCompletionRequest>, ModelProfileError> {
-        let request = chat_request(value);
-        Glm53FlashProfile.to_openai_chat_request(&request, &binding(Upstream::Tokenhub))
+    fn convert(value: &Value) -> Result<Option<ChatCompletionRequest>, ModelProfileError> {
+        let binding = binding(Upstream::Tokenhub);
+        ModelProfileRegistry::new()
+            .resolve(&binding.public_model)
+            .to_openai_chat_request(&chat_request(value), &binding)
     }
 
     #[test]
-    fn builtin_registry_selects_profile_by_exact_public_model_and_tokenhub_binding() {
-        let registry = ModelProfileRegistry::default();
+    fn builtin_registry_selects_profile_by_exact_public_model() {
+        let registry = ModelProfileRegistry::new();
         let request = chat_request(&json!({
             "model":"glm-5.3-flash",
-            "messages":[{"role":"user", "content":"hello"}]
+            "messages":[{"role":"user", "content":"hello"}],
+            "reasoning_effort":"medium"
         }));
+        let mut binding = binding(Upstream::Tokenhub);
+        assert!(matches!(
+            registry
+                .resolve(&binding.public_model)
+                .to_openai_chat_request(&request, &binding),
+            Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. })
+                if param == "reasoning_effort"
+        ));
 
-        let tokenhub = registry
-            .resolve("glm-5.3-flash")
-            .to_openai_chat_request(&request, &binding(Upstream::Tokenhub))
-            .expect("TokenHub profile converts");
-        assert!(tokenhub.is_some());
-
-        let ark = Glm53FlashProfile
-            .to_openai_chat_request(&request, &binding(Upstream::VolcengineArk))
-            .expect("Ark binding uses default conversion");
-        assert!(ark.is_none());
+        binding.public_model = "glm-alias".to_owned();
+        let fallback = registry
+            .resolve(&binding.public_model)
+            .to_openai_chat_request(&request, &binding)
+            .expect("unregistered alias uses default conversion")
+            .expect("default conversion produces a Chat request");
+        assert_eq!(
+            serde_json::to_value(fallback).expect("serialize outgoing request")["reasoning_effort"],
+            "medium"
+        );
     }
 
     #[test]
@@ -761,94 +800,155 @@ mod tests {
     }
 
     #[test]
-    fn preserves_sampling_and_reasoning_effort_without_top_k() {
-        let request = json!({
-            "model":"glm-5.3-flash",
-            "messages":[{"role":"user", "content":"hello"}],
-            "temperature":0.8,
-            "top_p":0.9,
-            "top_k":40,
-            "reasoning_effort":"low"
-        });
-        let converted = convert(&request)
-            .expect("convert request")
-            .expect("TokenHub profile handles request");
-        assert_eq!(converted.temperature, Some(0.8));
-        assert_eq!(converted.top_p, Some(0.9));
-        assert_eq!(converted.extra.get("top_k"), None);
-        assert_eq!(
-            converted
-                .reasoning_effort
-                .as_ref()
-                .and_then(ReasoningEffort::as_str),
-            Some("low")
+    fn preserves_supported_and_unclassified_effort_and_sampling_controls() {
+        for effort in [
+            None,
+            Some(json!("low")),
+            Some(json!("high")),
+            Some(json!("max")),
+            Some(json!("vendor-level")),
+            Some(json!(7)),
+        ] {
+            let request = json!({
+                "model":"glm-5.3-flash",
+                "messages":[{"role":"user", "content":"hello"}],
+                "temperature":0.5,
+                "top_p":0.75,
+                "reasoning_effort":effort,
+                "top_k":null
+            });
+            let converted = convert(&request)
+                .expect("registered profile converts")
+                .expect("GLM binding matches");
+            let body = serde_json::to_value(converted).expect("serialize outgoing request");
+            assert_eq!(body.get("reasoning_effort"), effort.as_ref());
+            assert_eq!(body["temperature"], 0.5);
+            assert_eq!(body["top_p"], 0.75);
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("top_k").is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_named_efforts_and_thinking_controls() {
+        for (options, param) in [
+            (json!({"reasoning_effort":"none"}), "reasoning_effort"),
+            (json!({"reasoning_effort":"minimal"}), "reasoning_effort"),
+            (json!({"reasoning_effort":"medium"}), "reasoning_effort"),
+            (json!({"reasoning_effort":"xhigh"}), "reasoning_effort"),
+            (
+                json!({"thinking":{"type":"enabled","budget_tokens":2048}}),
+                "thinking.budget_tokens",
+            ),
+            (
+                json!({"thinking":{"future_option":true}}),
+                "thinking.future_option",
+            ),
+            (json!({"thinking":{"type":"disabled"}}), "thinking.type"),
+            (json!({"thinking":{"type":"adaptive"}}), "thinking.type"),
+        ] {
+            let mut value =
+                json!({"model":"glm-5.3-flash", "messages":[{"role":"user", "content":"hello"}]});
+            value
+                .as_object_mut()
+                .expect("request object")
+                .extend(options.as_object().expect("options object").clone());
+            let error = convert(&value).expect_err("unsupported control cannot be rewritten");
+            assert!(
+                matches!(error, ModelProfileError::UnsupportedCapability { param: Some(ref field), .. } if field == param),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_typed_top_k_from_messages() {
+        let request = api::request_from_value(
+            &json!({
+                "model": "glm-5.3-flash",
+                "max_tokens": 256,
+                "messages": [{"role":"user", "content":"hello"}],
+                "top_k": 40
+            }),
+            UnifiedSourceProtocol::Messages,
+        )
+        .expect("parse Messages request");
+        let binding = binding(Upstream::Tokenhub);
+        let error = ModelProfileRegistry::new()
+            .resolve(&binding.public_model)
+            .to_openai_chat_request(&request, &binding)
+            .expect_err("typed top_k cannot be silently lost in Chat encoding");
+        assert!(
+            matches!(error, ModelProfileError::UnsupportedCapability { param: Some(param), .. } if param == "top_k")
         );
     }
 
     #[test]
-    fn maps_nearest_effort_and_rejects_unsupported_thinking() {
-        for (input, expected) in [
-            ("none", "low"),
-            ("minimal", "low"),
-            ("low", "low"),
-            ("medium", "high"),
-            ("high", "high"),
-            ("xhigh", "max"),
-            ("max", "max"),
-        ] {
-            let request = json!({
+    fn rejects_extension_only_top_k() {
+        let request = api::request_from_value(
+            &json!({
                 "model":"glm-5.3-flash",
-                "messages":[{"role":"user", "content":"hi"}],
-                "reasoning_effort":input
-            });
-            let converted = convert(&request)
-                .expect("map supported effort")
-                .expect("profile handles request");
-            assert_eq!(
-                converted
-                    .reasoning_effort
-                    .as_ref()
-                    .and_then(ReasoningEffort::as_str),
-                Some(expected)
-            );
-            assert!(converted.thinking.is_none());
-        }
-
-        let unknown = convert(&json!({
-            "model":"glm-5.3-flash",
-            "messages":[{"role":"user", "content":"hi"}],
-            "reasoning_effort":"vendor-effort"
-        }))
-        .expect("preserve unknown effort")
-        .expect("profile handles request");
-        assert_eq!(
-            unknown
-                .reasoning_effort
-                .as_ref()
-                .and_then(ReasoningEffort::as_str),
-            Some("vendor-effort")
+                "input":"hello",
+                "top_k":40
+            }),
+            UnifiedSourceProtocol::Responses,
+        )
+        .expect("parse Responses request");
+        assert!(request.options.top_k.is_none());
+        let binding = binding(Upstream::Tokenhub);
+        let error = ModelProfileRegistry::new()
+            .resolve(&binding.public_model)
+            .to_openai_chat_request(&request, &binding)
+            .expect_err("reject top_k even when it is not a typed field");
+        assert!(
+            matches!(error, ModelProfileError::UnsupportedCapability { param: Some(param), .. } if param == "top_k")
         );
+    }
 
-        let numeric = convert(&json!({
+    #[test]
+    fn rejects_explicit_top_k_from_chat() {
+        let error = convert(&json!({
             "model":"glm-5.3-flash",
-            "messages":[{"role":"user", "content":"hi"}],
-            "reasoning_effort":42
+            "messages":[{"role":"user", "content":"hello"}],
+            "top_k":0
         }))
-        .expect("preserve numeric effort")
-        .expect("profile handles request");
-        assert_eq!(
-            numeric.reasoning_effort,
-            Some(ReasoningEffort::Numeric(42.into()))
+        .expect_err("zero is still an explicit sampling control");
+        assert!(
+            matches!(error, ModelProfileError::UnsupportedCapability { param: Some(param), .. } if param == "top_k")
         );
+    }
 
-        for value in [
-            json!({"model":"glm-5.3-flash", "messages":[{"role":"user", "content":"hi"}], "thinking":{"type":"disabled"}}),
-            json!({"model":"glm-5.3-flash", "messages":[{"role":"user", "content":"hi"}], "thinking":{"type":"adaptive"}}),
+    #[test]
+    fn delegates_foreign_bindings_to_default_conversion() {
+        let request = chat_request(&json!({
+            "model":"glm-5.3-flash",
+            "messages":[{"role":"user", "content":"hello"}],
+            "reasoning_effort":"medium"
+        }));
+        let mut other_deployment = binding(Upstream::Tokenhub);
+        other_deployment.upstream_model = "glm-5.3-flashx".to_owned();
+        let mut other_dialect = binding(Upstream::Tokenhub);
+        other_dialect.dialect = Some(Dialect::OpenAiResponses);
+        for binding in [
+            binding(Upstream::VolcengineArk),
+            other_deployment,
+            other_dialect,
         ] {
-            assert!(matches!(
-                convert(&value),
-                Err(ModelProfileError::UnsupportedCapability { .. })
-            ));
+            assert!(
+                Glm53FlashProfile
+                    .to_openai_chat_request(&request, &binding)
+                    .expect("profile declines foreign binding")
+                    .is_none()
+            );
+            let fallback = ModelProfileRegistry::new()
+                .resolve(&binding.public_model)
+                .to_openai_chat_request(&request, &binding)
+                .expect("registry delegates to default conversion")
+                .expect("default conversion produces a Chat request");
+            assert_eq!(
+                serde_json::to_value(fallback).expect("serialize outgoing request")["reasoning_effort"],
+                "medium"
+            );
         }
     }
 
@@ -919,42 +1019,36 @@ mod tests {
     }
 
     #[test]
-    fn preserves_omitted_thinking_type_and_ignores_unsupported_optional_fields() {
-        let request = json!({
-            "model":"glm-5.3-flash",
-            "messages":[{"role":"user", "content":"hello"}],
-            "thinking":{"clear_thinking":true, "budget_tokens":2048, "future_option":true}
-        });
-        let converted = convert(&request)
-            .expect("convert thinking config")
+    fn preserves_enabled_thinking_and_boolean_clear_flag_without_injecting_type() {
+        for thinking in [
+            json!({"type":"enabled"}),
+            json!({"type":"enabled", "clear_thinking":false}),
+            json!({"clear_thinking":true}),
+        ] {
+            let converted = convert(&json!({
+                "model":"glm-5.3-flash",
+                "messages":[{"role":"user", "content":"hello"}],
+                "thinking":thinking
+            }))
+            .expect("convert supported thinking config")
             .expect("profile handles request");
+            assert_eq!(
+                serde_json::to_value(converted).expect("serialize converted request")["thinking"],
+                thinking
+            );
+        }
+    }
 
-        assert_eq!(
-            converted.extra.get("thinking"),
-            Some(&json!({"clear_thinking":true}))
-        );
-        assert_eq!(
-            serde_json::to_value(&converted).expect("serialize converted request")["thinking"],
-            json!({"clear_thinking":true})
-        );
-
-        let request = json!({
+    #[test]
+    fn rejects_invalid_clear_thinking_flag() {
+        let error = convert(&json!({
             "model":"glm-5.3-flash",
             "messages":[{"role":"user", "content":"hello"}],
             "thinking":{"type":"enabled", "clear_thinking":"invalid"}
-        });
-        let converted = convert(&request)
-            .expect("ignore invalid optional clear flag")
-            .expect("profile handles request");
-        let thinking = converted
-            .thinking
-            .as_ref()
-            .expect("enabled thinking is retained");
-        assert_eq!(thinking.kind, ThinkingType::Enabled);
-        assert_eq!(thinking.clear_thinking, None);
-        assert_eq!(
-            serde_json::to_value(&converted).expect("serialize converted request")["thinking"],
-            json!({"type":"enabled"})
+        }))
+        .expect_err("clear_thinking must be a boolean");
+        assert!(
+            matches!(error, ModelProfileError::InvalidRequest { param: Some(param), .. } if param == "thinking.clear_thinking")
         );
     }
 

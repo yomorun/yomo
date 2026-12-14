@@ -1,7 +1,7 @@
 //! Shared helpers for model-specific profiles.
 //!
-//! General normalization policy lives in `src/models/README.md`; each model's
-//! supported set and constraints live in its own `src/models/<model>.rs` header.
+//! General profile policy lives in `src/models/README.md`; each model's supported
+//! set and constraints live in its own `src/models/<model>.rs` header.
 
 use std::collections::HashMap;
 
@@ -178,8 +178,8 @@ impl ModelProfile for EffortProfile {
 
 /// Resolve the effort a request should send for a model with `supported` levels.
 ///
-/// The general policy is documented in `src/models/README.md`; the supported
-/// set is declared by the model's profile module:
+/// For profiles that use nearest-level normalization, the supported set is
+/// declared by the model's profile module:
 /// - supported named levels pass through unchanged;
 /// - other named levels are rewritten to the nearest supported level, with ties
 ///   going to the higher level so normalization never silently weakens quality;
@@ -201,6 +201,34 @@ pub(super) fn supported_effort(
         log_rewritten_effort(request, effort, &forwarded);
         forwarded
     })
+}
+
+/// Reject unsupported standard levels without rewriting them. Leave other
+/// strings and numeric values to the upstream when the dialect can carry them.
+pub(super) fn validate_named_effort(
+    effort: Option<&ReasoningEffort>,
+    supported: &[ReasoningEffortLevel],
+    display_model: &str,
+) -> Result<(), ModelProfileError> {
+    let Some(ReasoningEffort::Named(requested)) = effort else {
+        return Ok(());
+    };
+    if supported.contains(requested) {
+        return Ok(());
+    }
+    let allowed = supported
+        .iter()
+        .copied()
+        .map(effort_name)
+        .collect::<Vec<_>>();
+    Err(unsupported_capability(
+        format!(
+            "{display_model} does not support reasoning_effort `{}`; supported levels: {}",
+            effort_name(*requested),
+            allowed.join(", "),
+        ),
+        "reasoning_effort",
+    ))
 }
 
 /// Resolve the effort after applying a model's documented spellings.
@@ -913,9 +941,41 @@ fn claude_unsupported(message: impl Into<String>, param: &str) -> ModelProfileEr
 
 #[cfg(test)]
 mod tests {
+    use crate::models::ModelProfileError;
     use crate::provider::{ReasoningEffort, ReasoningEffortLevel, UnifiedRequest};
 
-    use super::{aliased_supported_effort, supported_effort};
+    use super::{aliased_supported_effort, supported_effort, validate_named_effort};
+
+    #[test]
+    fn validate_named_effort_accepts_supported_or_unclassified_values() {
+        let supported = [ReasoningEffortLevel::Low, ReasoningEffortLevel::High];
+        for effort in [
+            None,
+            Some(ReasoningEffort::Named(ReasoningEffortLevel::Low)),
+            Some(ReasoningEffort::Other("provider-specific".to_owned())),
+            Some(ReasoningEffort::Numeric(7.into())),
+        ] {
+            assert_eq!(
+                validate_named_effort(effort.as_ref(), &supported, "public-model"),
+                Ok(()),
+                "effort: {effort:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_named_effort_rejects_unsupported_level_with_public_diagnostic() {
+        let supported = [ReasoningEffortLevel::Low, ReasoningEffortLevel::High];
+        let effort = ReasoningEffort::Named(ReasoningEffortLevel::Medium);
+        assert_eq!(
+            validate_named_effort(Some(&effort), &supported, "public-model"),
+            Err(ModelProfileError::UnsupportedCapability {
+                message: "public-model does not support reasoning_effort `medium`; supported levels: low, high"
+                    .to_owned(),
+                param: Some("reasoning_effort".to_owned()),
+            })
+        );
+    }
 
     #[test]
     fn supported_effort_maps_unsupported_names_to_nearest_and_breaks_ties_upward() {

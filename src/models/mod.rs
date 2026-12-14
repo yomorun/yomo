@@ -680,21 +680,15 @@ mod tests {
                 .as_ref()
                 .and_then(|effort| effort.as_str()),
             Some("medium"),
-            "an empty registry must not apply the built-in glm-5.3-flash normalization"
+            "an empty registry must not apply the built-in glm-5.3-flash validation"
         );
 
-        // The built-in registry rewrites the same request onto the supported set.
-        let builtin = ModelProfileRegistry::default()
+        let error = ModelProfileRegistry::default()
             .resolve("glm-5.3-flash")
             .to_openai_chat_request(&request, &glm_binding)
-            .expect("built-in conversion")
-            .expect("built-in profile handles this binding");
-        assert_eq!(
-            builtin
-                .reasoning_effort
-                .as_ref()
-                .and_then(|effort| effort.as_str()),
-            Some("high")
+            .expect_err("glm-5.3-flash does not support medium reasoning effort");
+        assert!(
+            matches!(error, ModelProfileError::UnsupportedCapability { param: Some(param), .. } if param == "reasoning_effort")
         );
 
         // A profile registered on top of an empty registry still applies.
