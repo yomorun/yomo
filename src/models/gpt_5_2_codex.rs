@@ -5,7 +5,8 @@
 //! - <https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/reasoning>
 //!
 //! Binding: Azure OpenAI / Responses.
-//! Reasoning effort: low, medium, high, xhigh; other named levels map to the nearest supported level.
+//! Reasoning effort: low, medium, high, xhigh; other standard
+//! levels are rejected. Omission retains the upstream default.
 
 use crate::provider::ReasoningEffortLevel;
 use crate::upstreams::Upstream;

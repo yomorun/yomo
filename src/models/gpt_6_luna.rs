@@ -3,51 +3,27 @@
 //! Source: <https://developers.openai.com/api/docs/models/gpt-6-luna>
 //!
 //! Binding: Azure OpenAI / Responses.
-//! Reasoning effort: none, low, medium, high, xhigh, max; other named levels map to the nearest supported level.
-//! Thinking: OpenAI Responses has no adaptive mode, so an adaptive control is
-//! treated as the model default and dropped; an explicit effort is kept.
+//! Reasoning effort: none, low, medium, high, xhigh, max; other standard levels
+//! are rejected. Omission retains the upstream default.
+//! Uses the shared Azure GPT Responses thinking conversion.
 
-use log::debug;
-
-use crate::models::{ModelProfile, ModelProfileError};
-use crate::openai_responses_types::ResponsesRequest;
-use crate::provider::{ReasoningEffortLevel, UnifiedRequest};
-use crate::serve_config::ModelBinding;
+use crate::provider::ReasoningEffortLevel;
 use crate::upstreams::Upstream;
 
-use super::profile_support::{
-    drop_adaptive_thinking, is_responses_binding, to_responses_request_with_supported_effort,
-};
-
-const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[
-    ReasoningEffortLevel::None,
-    ReasoningEffortLevel::Low,
-    ReasoningEffortLevel::Medium,
-    ReasoningEffortLevel::High,
-    ReasoningEffortLevel::XHigh,
-    ReasoningEffortLevel::Max,
-];
+use super::profile_support::EffortProfile;
 
 /// GPT-6 Luna profile for its exact public model name.
-pub struct Gpt6LunaProfile;
-
-impl ModelProfile for Gpt6LunaProfile {
-    fn to_openai_responses_request(
-        &self,
-        request: &UnifiedRequest,
-        binding: &ModelBinding,
-    ) -> Result<Option<ResponsesRequest>, ModelProfileError> {
-        if !is_responses_binding(binding, Upstream::AzureOpenai) {
-            return Ok(None);
-        }
-        let mut normalized = request.clone();
-        if drop_adaptive_thinking(&mut normalized) {
-            debug!("gpt-6-luna profile: dropped adaptive thinking for the Responses target");
-        }
-        to_responses_request_with_supported_effort(&normalized, binding, SUPPORTED_EFFORTS)
-            .map(Some)
-    }
-}
+pub(super) const PROFILE: EffortProfile = EffortProfile::responses(
+    Upstream::AzureOpenai,
+    &[
+        ReasoningEffortLevel::None,
+        ReasoningEffortLevel::Low,
+        ReasoningEffortLevel::Medium,
+        ReasoningEffortLevel::High,
+        ReasoningEffortLevel::XHigh,
+        ReasoningEffortLevel::Max,
+    ],
+);
 
 #[cfg(test)]
 mod tests {
@@ -55,12 +31,12 @@ mod tests {
 
     use crate::api;
     use crate::dialects::Dialect;
-    use crate::models::ModelProfile;
-    use crate::provider::UnifiedSourceProtocol;
+    use crate::models::{ModelProfile, ModelProfileError};
+    use crate::provider::{UnifiedRequest, UnifiedSourceProtocol};
     use crate::serve_config::ModelBinding;
     use crate::upstreams::Upstream;
 
-    use super::Gpt6LunaProfile;
+    use super::PROFILE;
 
     fn binding() -> ModelBinding {
         ModelBinding {
@@ -74,7 +50,7 @@ mod tests {
         }
     }
 
-    fn request(thinking: Value) -> crate::provider::UnifiedRequest {
+    fn request(thinking: Value) -> UnifiedRequest {
         let mut request = api::request_from_value(
             &json!({"model": "gpt-6-luna", "messages": [{"role": "user", "content": "hi"}]}),
             UnifiedSourceProtocol::ChatCompletions,
@@ -87,11 +63,8 @@ mod tests {
 
     #[test]
     fn adaptive_thinking_is_dropped_and_effort_kept() {
-        let request = Gpt6LunaProfile
-            .to_openai_responses_request(
-                &request(json!({"type": "adaptive", "display": "updates"})),
-                &binding(),
-            )
+        let request = PROFILE
+            .to_openai_responses_request(&request(json!({"type": "adaptive"})), &binding())
             .expect("profile conversion")
             .expect("gpt-6-luna handles Responses");
         let body = serde_json::to_value(request).expect("serialize");
@@ -103,17 +76,49 @@ mod tests {
     }
 
     #[test]
-    fn concrete_thinking_controls_are_preserved() {
-        let request = Gpt6LunaProfile
-            .to_openai_responses_request(
-                &request(json!({"type": "enabled", "budget_tokens": 2048})),
-                &binding(),
-            )
+    fn disabled_thinking_without_effort_encodes_none() {
+        let mut request = request(json!({"type":"disabled"}));
+        request.options.reasoning_effort = None;
+        let converted = PROFILE
+            .to_openai_responses_request(&request, &binding())
             .expect("profile conversion")
             .expect("gpt-6-luna handles Responses");
-        let body = serde_json::to_value(request).expect("serialize");
-        assert_eq!(body["thinking"]["type"], "enabled");
-        assert_eq!(body["reasoning"]["effort"], "high");
+        let body = serde_json::to_value(converted).expect("serialize");
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["reasoning"]["effort"], "none");
+    }
+
+    #[test]
+    fn extra_thinking_controls_are_rejected() {
+        for (thinking, expected) in [
+            (
+                json!({"type":"adaptive", "display":"updates"}),
+                "thinking.display",
+            ),
+            (
+                json!({"type":"enabled", "budget_tokens":2048}),
+                "thinking.budget_tokens",
+            ),
+        ] {
+            let error = PROFILE
+                .to_openai_responses_request(&request(thinking), &binding())
+                .expect_err("an explicit control cannot be dropped");
+            assert!(matches!(
+                error,
+                ModelProfileError::UnsupportedCapability { param: Some(param), .. } if param == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn disabled_thinking_with_explicit_high_effort_is_a_conflict() {
+        let error = PROFILE
+            .to_openai_responses_request(&request(json!({"type":"disabled"})), &binding())
+            .expect_err("a conflict must not override explicit effort");
+        assert!(matches!(
+            error,
+            ModelProfileError::InvalidRequest { param: Some(param), .. } if param == "reasoning.effort"
+        ));
     }
 
     #[test]
@@ -121,7 +126,7 @@ mod tests {
         let mut foreign = binding();
         foreign.upstream = Upstream::GoogleVertex;
         assert!(
-            Gpt6LunaProfile
+            PROFILE
                 .to_openai_responses_request(&request(json!({"type": "adaptive"})), &foreign,)
                 .expect("profile conversion")
                 .is_none()

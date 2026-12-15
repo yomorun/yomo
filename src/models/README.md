@@ -34,9 +34,23 @@ Return a parameter error for an unsupported named level instead of choosing a
 nearby level. Keep unclassified strings and numeric values for the upstream to
 validate when the target dialect can represent them.
 
-Hy4 Flash and GLM-5.3-Flash enforce this policy in their normal Chat Completions
-hooks. Some other profiles still use nearest-level normalization; consult each
-profile's header for its current behavior and binding scope.
+Hy4 Flash, GLM-5.2, GLM-5.3, GLM-5.3-Flash, the GPT profiles, and the scoped
+DeepSeek V4 profiles enforce this policy. GPT profiles using Azure Chat and the
+Responses encoder require string effort values. Registered Azure GPT Chat and
+Responses profiles translate bare thinking controls only when the control
+defers to the model default or its equivalent effort is supported by that
+model. Consult each profile's header for its behavior and binding scope.
+
+The registered Gemini Vertex bindings that use `thinkingLevel` reject explicit
+token budgets and disabled thinking when those controls cannot be represented.
+Explicit output limits above a known model cap are rejected, not clamped. The
+model adapter runs after the dialect has restored thought signatures.
+
+Claude Bedrock bindings preserve accepted effort, thinking modes, and sampling.
+Verified model constraints reject incompatible explicit controls before encoding;
+otherwise the upstream validates them. `between_tools` is a distinct mode, not
+a substitute for `disabled`. Bedrock carries Claude `top_k` in its additional
+model request fields when present.
 
 ## Thinking, sampling, and validation policy
 

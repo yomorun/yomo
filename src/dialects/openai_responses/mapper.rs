@@ -2,9 +2,10 @@
 use crate::api::responses::{error_from_value, output_item_from_value, parse_content};
 use crate::api::{request_to_value, response_from_value};
 use crate::openai_responses_types::{ResponsesRequest, ResponsesResponse, ResponsesStreamEvent};
+use crate::openai_types::ErrorDetail;
 use crate::provider::*;
 use crate::upstreams::{Upstream, parse_error};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 pub(super) fn apply_optional_bearer_auth(
@@ -39,7 +40,6 @@ pub(super) fn upstream_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::StatusCode;
     use reqwest::header;
 
     #[test]
@@ -163,6 +163,18 @@ mod tests {
         assert_eq!(body["thinking"]["type"], "disabled");
     }
     #[test]
+    fn native_responses_encoding_rejects_numeric_reasoning_effort_as_bad_request() {
+        let mut request = UnifiedRequest::default();
+        request.options.reasoning_effort = Some(ReasoningEffort::Numeric(7.into()));
+        let error = ir_to_responses_request(&request, "deployment")
+            .expect_err("typed Responses requests cannot encode numeric effort");
+        let (status, detail) = error.public_error().expect("public parameter error");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(detail.code.as_deref(), Some("unsupported_conversion"));
+        assert_eq!(detail.param.as_deref(), Some("reasoning.effort"));
+    }
+
+    #[test]
     fn stream_summary_and_function_arguments_target_different_locations() {
         let mut state = StreamMapState {
             response_id: "r".into(),
@@ -183,6 +195,17 @@ pub fn ir_to_responses_request(
 ) -> Result<ResponsesRequest, ProviderError> {
     let mut body = request_to_value(request, UnifiedSourceProtocol::Responses)
         .map_err(ProviderError::internal)?;
+    if body["reasoning"]["effort"].is_number() {
+        return Err(ProviderError::Public {
+            status: StatusCode::BAD_REQUEST,
+            error: ErrorDetail {
+                message: "reasoning.effort must be a string for Responses".to_owned(),
+                r#type: "invalid_request_error".to_owned(),
+                code: Some("unsupported_conversion".to_owned()),
+                param: Some("reasoning.effort".to_owned()),
+            },
+        });
+    }
     body["model"] = json!(model);
     serde_json::from_value(body).map_err(|e| ProviderError::internal(e.to_string()))
 }

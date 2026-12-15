@@ -3,7 +3,7 @@
 //! Source: <https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-carbon>
 //!
 //! Binding: Google Vertex / Gemini generateContent, exact public model `gemini-4-carbon`.
-//! Reasoning effort: low, medium, high; `none`/`minimal` map to low, `xhigh`/`max` to high.
+//! Reasoning effort: low, medium, high; other levels are rejected.
 //! Thinking: only `thinkingLevel` (LOW, MEDIUM, HIGH); the model rejects
 //! `thinking_budget` and `thinking_level="MINIMAL"` with HTTP 400.
 //! Output: 65,536 tokens streaming and 32,768 tokens non-streaming.
@@ -16,7 +16,7 @@ use crate::provider::UnifiedRequest;
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
-use super::profile_support::{apply_gemini_reasoning_controls, gemini_clamp_output_tokens};
+use super::profile_support::{apply_gemini_reasoning_controls, validate_gemini_output_tokens};
 
 const GEMINI_4_CARBON_MODEL: &str = "gemini-4-carbon";
 const MAX_OUTPUT_TOKENS: i32 = 65_536;
@@ -35,18 +35,22 @@ impl ModelProfile for Gemini4CarbonProfile {
         if !is_gemini_4_carbon_binding(binding) {
             return Ok(());
         }
-        let Some(generation) = dialect_request.generation_config.as_mut() else {
-            return Ok(());
-        };
-        apply_gemini_reasoning_controls(request, generation, GEMINI_4_CARBON_MODEL, false)?;
-
         let cap = if request.controls.stream.unwrap_or(false) {
             MAX_OUTPUT_TOKENS
         } else {
             NON_STREAM_MAX_OUTPUT_TOKENS
         };
-        gemini_clamp_output_tokens(generation, cap, GEMINI_4_CARBON_MODEL);
-        Ok(())
+        validate_gemini_output_tokens(
+            dialect_request.generation_config.as_ref(),
+            cap,
+            &binding.public_model,
+        )?;
+        apply_gemini_reasoning_controls(
+            request,
+            &mut dialect_request.generation_config,
+            &binding.public_model,
+            false,
+        )
     }
 }
 
@@ -64,7 +68,7 @@ mod tests {
     use crate::dialects::google_vertex::types::{
         VertexGenerateContentRequest, VertexGenerationConfig, VertexThinkingLevel,
     };
-    use crate::models::ModelProfile;
+    use crate::models::{ModelProfile, ModelProfileError};
     use crate::provider::{UnifiedRequest, UnifiedSourceProtocol};
     use crate::serve_config::ModelBinding;
     use crate::upstreams::Upstream;
@@ -108,15 +112,11 @@ mod tests {
     }
 
     #[test]
-    fn maps_documented_effort_levels_and_clamps_xhigh() {
+    fn maps_documented_effort_levels() {
         for (effort, expected) in [
-            ("none", VertexThinkingLevel::Low),
-            ("minimal", VertexThinkingLevel::Low),
             ("low", VertexThinkingLevel::Low),
             ("medium", VertexThinkingLevel::Medium),
             ("high", VertexThinkingLevel::High),
-            ("xhigh", VertexThinkingLevel::High),
-            ("max", VertexThinkingLevel::High),
         ] {
             let request = chat_request(json!({
                 "model": "gemini-4-carbon",
@@ -136,46 +136,48 @@ mod tests {
     }
 
     #[test]
-    fn maps_an_enabled_thinking_budget_to_the_closest_level() {
+    fn rejects_an_explicit_thinking_budget() {
         let request = chat_request(json!({
             "model": "gemini-4-carbon",
             "messages": [{"role": "user", "content": "hello"}],
             "thinking": {"type": "enabled", "budget_tokens": 2048}
         }));
         let mut body = base_body(None);
-        Gemini4CarbonProfile
-            .adapt_gemini_generate_content_request(&request, &binding("gemini-4-carbon"), &mut body)
-            .expect("convert budget");
-        let config = body
-            .generation_config
-            .and_then(|config| config.thinking_config)
-            .expect("thinking config");
-        assert_eq!(config.thinking_level, Some(VertexThinkingLevel::Medium));
-        assert_eq!(config.thinking_budget, None);
+        let result = Gemini4CarbonProfile.adapt_gemini_generate_content_request(
+            &request,
+            &binding("gemini-4-carbon"),
+            &mut body,
+        );
+        assert!(
+            matches!(result, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "thinking.budget_tokens")
+        );
     }
 
     #[test]
-    fn caps_non_streaming_output_but_allows_streaming() {
-        for (stream, expected) in [(false, 32_768), (true, 65_536)] {
-            let request = chat_request(json!({
-                "model": "gemini-4-carbon",
-                "messages": [{"role": "user", "content": "hello"}],
-                "max_tokens": 100_000,
-                "stream": stream
-            }));
-            let mut body = base_body(Some(100_000));
-            Gemini4CarbonProfile
-                .adapt_gemini_generate_content_request(
+    fn enforces_stream_specific_output_limit_without_clamping() {
+        for (stream, cap) in [(false, 32_768), (true, 65_536)] {
+            for (requested, valid) in [(cap, true), (cap + 1, false)] {
+                let request = chat_request(
+                    json!({"model":"gemini-4-carbon","messages":[{"role":"user","content":"hello"}],"max_tokens":requested,"stream":stream}),
+                );
+                let mut body = base_body(Some(requested));
+                let result = Gemini4CarbonProfile.adapt_gemini_generate_content_request(
                     &request,
                     &binding("gemini-4-carbon"),
                     &mut body,
-                )
-                .expect("clamp output");
-            assert_eq!(
-                body.generation_config.expect("config").max_output_tokens,
-                Some(expected),
-                "stream={stream}"
-            );
+                );
+                if valid {
+                    result.expect("limit is inclusive");
+                } else {
+                    assert!(
+                        matches!(result, Err(ModelProfileError::InvalidRequest { param: Some(param), .. }) if param == "max_output_tokens")
+                    );
+                }
+                assert_eq!(
+                    body.generation_config.expect("config").max_output_tokens,
+                    Some(requested)
+                );
+            }
         }
     }
 

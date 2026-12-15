@@ -3,7 +3,7 @@
 //! Source: <https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-neon>
 //!
 //! Binding: Google Vertex / Gemini generateContent, exact public model `gemini-4-neon`.
-//! Reasoning effort: low, medium, high, xhigh; `none`/`minimal` map to low, `max` to high.
+//! Reasoning effort: low, medium, high, xhigh; other levels are rejected.
 //! Thinking: only `thinkingLevel` (LOW, MEDIUM, HIGH, XHIGH); the model rejects
 //! `thinking_budget` and `thinking_level="MINIMAL"` with HTTP 400.
 //! Output: 65,536 tokens per foreground segment.
@@ -33,10 +33,12 @@ impl ModelProfile for Gemini4NeonProfile {
         if !is_gemini_4_neon_binding(binding) {
             return Ok(());
         }
-        let Some(generation) = dialect_request.generation_config.as_mut() else {
-            return Ok(());
-        };
-        apply_gemini_reasoning_controls(request, generation, GEMINI_4_NEON_MODEL, true)
+        apply_gemini_reasoning_controls(
+            request,
+            &mut dialect_request.generation_config,
+            &binding.public_model,
+            true,
+        )
     }
 }
 
@@ -54,7 +56,7 @@ mod tests {
     use crate::dialects::google_vertex::types::{
         VertexGenerateContentRequest, VertexGenerationConfig, VertexThinkingLevel,
     };
-    use crate::models::ModelProfile;
+    use crate::models::{ModelProfile, ModelProfileError};
     use crate::provider::{UnifiedRequest, UnifiedSourceProtocol};
     use crate::serve_config::ModelBinding;
     use crate::upstreams::Upstream;
@@ -97,13 +99,10 @@ mod tests {
     #[test]
     fn maps_documented_effort_levels_and_forwards_xhigh() {
         for (effort, expected) in [
-            ("none", VertexThinkingLevel::Low),
-            ("minimal", VertexThinkingLevel::Low),
             ("low", VertexThinkingLevel::Low),
             ("medium", VertexThinkingLevel::Medium),
             ("high", VertexThinkingLevel::High),
             ("xhigh", VertexThinkingLevel::Xhigh),
-            ("max", VertexThinkingLevel::High),
         ] {
             let request = chat_request(json!({
                 "model": "gemini-4-neon",
@@ -123,17 +122,21 @@ mod tests {
     }
 
     #[test]
-    fn maps_an_enabled_thinking_budget_to_the_closest_level() {
+    fn rejects_an_explicit_thinking_budget() {
         let request = chat_request(json!({
             "model": "gemini-4-neon",
             "messages": [{"role": "user", "content": "hello"}],
             "thinking": {"type": "enabled", "budget_tokens": 2048}
         }));
         let mut body = base_body();
-        Gemini4NeonProfile
-            .adapt_gemini_generate_content_request(&request, &binding("gemini-4-neon"), &mut body)
-            .expect("convert budget");
-        assert_eq!(thinking_level(body), Some(VertexThinkingLevel::Medium));
+        let result = Gemini4NeonProfile.adapt_gemini_generate_content_request(
+            &request,
+            &binding("gemini-4-neon"),
+            &mut body,
+        );
+        assert!(
+            matches!(result, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "thinking.budget_tokens")
+        );
     }
 
     #[test]

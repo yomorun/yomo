@@ -3,9 +3,8 @@
 //! General profile policy lives in `src/models/README.md`; each model's supported
 //! set and constraints live in its own `src/models/<model>.rs` header.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 
-use log::debug;
 use serde_json::{Map, Value, json};
 
 use crate::dialects::Dialect;
@@ -15,7 +14,7 @@ use crate::dialects::google_vertex::types::{
 use crate::dialects::openai_chat_completions::mapper::request_to_chat;
 use crate::dialects::openai_responses::mapper::ir_to_responses_request;
 use crate::models::{ModelProfile, ModelProfileError, from_dialect_conversion_error};
-use crate::openai_responses_types::{ResponsesReasoningConfig, ResponsesRequest};
+use crate::openai_responses_types::ResponsesRequest;
 use crate::openai_types::ChatCompletionRequest;
 use crate::provider::{
     ReasoningEffort, ReasoningEffortLevel, UnifiedContentPart, UnifiedContentPartKind,
@@ -61,24 +60,64 @@ pub(super) fn to_chat_request(
     request_to_chat(request).map_err(from_dialect_conversion_error)
 }
 
-/// Convert to Chat and apply an already resolved effort override.
-pub(super) fn to_chat_request_with_effort(
+/// Encode matched DeepSeek V4 bindings without letting the upstream encoder
+/// discard an explicit effort or budget that conflicts with disabled thinking.
+pub(super) fn to_deepseek_v4_chat_request(
     request: &UnifiedRequest,
-    effort: Option<ReasoningEffort>,
+    public_model: &str,
 ) -> Result<ChatCompletionRequest, ModelProfileError> {
+    const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[
+        ReasoningEffortLevel::None,
+        ReasoningEffortLevel::Low,
+        ReasoningEffortLevel::High,
+        ReasoningEffortLevel::Max,
+    ];
+    let effort = request.options.reasoning_effort.as_ref();
+    validate_named_effort(effort, SUPPORTED_EFFORTS, public_model)?;
+
+    validate_thinking_modes(
+        request.options.thinking.as_ref(),
+        &["enabled", "disabled"],
+        public_model,
+    )?;
+    validate_thinking_effort_conflicts(request, public_model)?;
+
     let mut chat_request = to_chat_request(request)?;
-    if let Some(effort) = effort {
-        chat_request.reasoning_effort = Some(effort);
-    }
+    preserve_raw_thinking(request, &mut chat_request);
     Ok(chat_request)
 }
 
-/// Convert to Chat and normalize the effort onto the model's supported levels.
-pub(super) fn to_chat_request_with_supported_effort(
+/// Reject combinations the TokenHub and Ark Chat encoders would silently strip.
+/// Call after validating the model's accepted thinking modes.
+pub(super) fn validate_thinking_effort_conflicts(
     request: &UnifiedRequest,
-    supported: &[ReasoningEffortLevel],
-) -> Result<ChatCompletionRequest, ModelProfileError> {
-    to_chat_request_with_effort(request, supported_effort(request, supported))
+    public_model: &str,
+) -> Result<(), ModelProfileError> {
+    if let Some(thinking) = request.options.thinking.as_ref() {
+        let disabled = thinking["type"].as_str() == Some("disabled");
+        if request
+            .options
+            .reasoning_effort
+            .as_ref()
+            .is_some_and(|effort| disabled != effort.is_none())
+        {
+            return Err(ModelProfileError::InvalidRequest {
+                message: format!(
+                    "reasoning_effort conflicts with thinking.type for {public_model}"
+                ),
+                param: Some("reasoning_effort".to_owned()),
+            });
+        }
+        if disabled && thinking.get("budget_tokens").is_some() {
+            return Err(unsupported_capability(
+                format!(
+                    "{public_model} does not support a thinking budget when thinking is disabled"
+                ),
+                "thinking.budget_tokens",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn to_responses_request(
@@ -88,29 +127,65 @@ pub(super) fn to_responses_request(
     ir_to_responses_request(request, &binding.upstream_model).map_err(from_dialect_conversion_error)
 }
 
-/// Convert to Responses and map the effort onto the model's supported levels.
-pub(super) fn to_responses_request_with_supported_effort(
-    request: &UnifiedRequest,
-    binding: &ModelBinding,
-    supported: &[ReasoningEffortLevel],
-) -> Result<ResponsesRequest, ModelProfileError> {
-    let mut responses_request = to_responses_request(request, binding)?;
-    if let Some(effort) = supported_effort(request, supported)
-        && let Some(value) = effort.as_str()
+/// Check that omitting a thinking object does not lose an explicit control.
+fn validate_bare_thinking(thinking: &Map<String, Value>) -> Result<(), ModelProfileError> {
+    if let Some(field) = thinking
+        .keys()
+        .filter(|field| field.as_str() != "type")
+        .min()
     {
-        responses_request
-            .reasoning
-            .get_or_insert_with(|| ResponsesReasoningConfig {
-                effort: None,
-                summary: None,
-                extra: HashMap::new(),
-            })
-            .effort = Some(value.to_owned());
+        let param = format!("thinking.{field}");
+        return Err(unsupported_capability(
+            format!("{param} cannot be represented by the selected model"),
+            &param,
+        ));
     }
-    Ok(responses_request)
+    Ok(())
 }
 
-/// A profile whose only request behavior is effort normalization.
+/// Resolve thinking controls that can be expressed by a GPT reasoning effort.
+fn azure_gpt_effort(
+    request: &UnifiedRequest,
+    effort_param: &str,
+) -> Result<Option<ReasoningEffort>, ModelProfileError> {
+    let effort = request.options.reasoning_effort.as_ref();
+    let Some(thinking) = &request.options.thinking else {
+        return Ok(effort.cloned());
+    };
+    let mode = match thinking {
+        Value::Bool(true) => Some("enabled"),
+        Value::Bool(false) => Some("disabled"),
+        Value::Object(fields) => {
+            validate_bare_thinking(fields)?;
+            fields.get("type").and_then(Value::as_str)
+        }
+        _ => None,
+    };
+    match (mode, effort) {
+        (Some("adaptive"), _) => Ok(effort.cloned()),
+        (Some("disabled"), None | Some(ReasoningEffort::Named(ReasoningEffortLevel::None))) => {
+            Ok(Some(ReasoningEffort::Named(ReasoningEffortLevel::None)))
+        }
+        (Some("enabled"), Some(ReasoningEffort::Named(level)))
+            if *level != ReasoningEffortLevel::None =>
+        {
+            Ok(effort.cloned())
+        }
+        (Some("disabled"), Some(_))
+        | (Some("enabled"), Some(ReasoningEffort::Named(ReasoningEffortLevel::None))) => {
+            Err(ModelProfileError::InvalidRequest {
+                message: format!("{effort_param} conflicts with thinking.type"),
+                param: Some(effort_param.to_owned()),
+            })
+        }
+        _ => Err(unsupported_capability(
+            "thinking.type cannot be represented without an equivalent reasoning_effort",
+            "thinking.type",
+        )),
+    }
+}
+
+/// A profile for models whose only special handling is reasoning effort.
 #[derive(Clone, Copy)]
 pub(super) struct EffortProfile {
     endpoint: EffortEndpoint,
@@ -125,14 +200,11 @@ enum EffortEndpoint {
 }
 
 impl EffortProfile {
-    /// Profile for a model served through Chat Completions.
-    pub(super) const fn chat(
-        upstream: Upstream,
-        supported: &'static [ReasoningEffortLevel],
-    ) -> Self {
+    /// Profile for a GPT model served through Azure Chat Completions.
+    pub(super) const fn azure_chat(supported: &'static [ReasoningEffortLevel]) -> Self {
         Self {
             endpoint: EffortEndpoint::Chat,
-            upstream,
+            upstream: Upstream::AzureOpenai,
             supported,
         }
     }
@@ -159,7 +231,40 @@ impl ModelProfile for EffortProfile {
         if self.endpoint != EffortEndpoint::Chat || !is_chat_binding(binding, self.upstream) {
             return Ok(None);
         }
-        to_chat_request_with_supported_effort(request, self.supported).map(Some)
+        let mut request = Cow::Borrowed(request);
+        if matches!(
+            request.options.reasoning_effort,
+            Some(ReasoningEffort::Numeric(_))
+        ) {
+            return Err(unsupported_capability(
+                "reasoning_effort must be a string for this model",
+                "reasoning_effort",
+            ));
+        }
+        if let Some(field) = request
+            .options
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|kwargs| kwargs.keys().min())
+        {
+            let param = format!("chat_template_kwargs.{field}");
+            return Err(unsupported_capability(
+                format!("{param} cannot be represented by the selected model"),
+                &param,
+            ));
+        }
+        if request.options.thinking.is_some() {
+            let effort = azure_gpt_effort(&request, "reasoning_effort")?;
+            let options = &mut request.to_mut().options;
+            options.reasoning_effort = effort;
+            options.thinking = None;
+        }
+        validate_named_effort(
+            request.options.reasoning_effort.as_ref(),
+            self.supported,
+            &binding.public_model,
+        )?;
+        to_chat_request(&request).map(Some)
     }
 
     fn to_openai_responses_request(
@@ -172,35 +277,21 @@ impl ModelProfile for EffortProfile {
         {
             return Ok(None);
         }
-        to_responses_request_with_supported_effort(request, binding, self.supported).map(Some)
+        let mut request = Cow::Borrowed(request);
+        if binding.upstream == Upstream::AzureOpenai && request.options.thinking.is_some() {
+            let effort = azure_gpt_effort(&request, "reasoning.effort")?;
+            let options = &mut request.to_mut().options;
+            options.reasoning_effort = effort;
+            options.thinking = None;
+        }
+        validate_named_effort_at(
+            request.options.reasoning_effort.as_ref(),
+            self.supported,
+            &binding.public_model,
+            "reasoning.effort",
+        )?;
+        to_responses_request(&request, binding).map(Some)
     }
-}
-
-/// Resolve the effort a request should send for a model with `supported` levels.
-///
-/// For profiles that use nearest-level normalization, the supported set is
-/// declared by the model's profile module:
-/// - supported named levels pass through unchanged;
-/// - other named levels are rewritten to the nearest supported level, with ties
-///   going to the higher level so normalization never silently weakens quality;
-/// - unknown strings and numeric values pass through for the upstream to validate;
-/// - omitted efforts stay omitted.
-pub(super) fn supported_effort(
-    request: &UnifiedRequest,
-    supported: &[ReasoningEffortLevel],
-) -> Option<ReasoningEffort> {
-    let effort = request.options.reasoning_effort.as_ref()?;
-    let ReasoningEffort::Named(requested) = effort else {
-        return Some(effort.clone());
-    };
-    if supported.contains(requested) {
-        return Some(ReasoningEffort::Named(*requested));
-    }
-    nearest_effort(*requested, supported).map(|nearest| {
-        let forwarded = ReasoningEffort::from(effort_name(nearest));
-        log_rewritten_effort(request, effort, &forwarded);
-        forwarded
-    })
 }
 
 /// Reject unsupported standard levels without rewriting them. Leave other
@@ -209,6 +300,15 @@ pub(super) fn validate_named_effort(
     effort: Option<&ReasoningEffort>,
     supported: &[ReasoningEffortLevel],
     display_model: &str,
+) -> Result<(), ModelProfileError> {
+    validate_named_effort_at(effort, supported, display_model, "reasoning_effort")
+}
+
+fn validate_named_effort_at(
+    effort: Option<&ReasoningEffort>,
+    supported: &[ReasoningEffortLevel],
+    display_model: &str,
+    param: &str,
 ) -> Result<(), ModelProfileError> {
     let Some(ReasoningEffort::Named(requested)) = effort else {
         return Ok(());
@@ -223,84 +323,12 @@ pub(super) fn validate_named_effort(
         .collect::<Vec<_>>();
     Err(unsupported_capability(
         format!(
-            "{display_model} does not support reasoning_effort `{}`; supported levels: {}",
+            "{display_model} does not support {param} `{}`; supported levels: {}",
             effort_name(*requested),
             allowed.join(", "),
         ),
-        "reasoning_effort",
+        param,
     ))
-}
-
-/// Resolve the effort after applying a model's documented spellings.
-///
-/// `aliases` map provider-specific spellings onto a supported level before the
-/// [`supported_effort`] policy is applied.
-pub(super) fn aliased_supported_effort(
-    request: &UnifiedRequest,
-    supported: &[ReasoningEffortLevel],
-    aliases: &[(&str, ReasoningEffortLevel)],
-) -> Option<ReasoningEffort> {
-    if let Some(value) = request
-        .options
-        .reasoning_effort
-        .as_ref()
-        .and_then(ReasoningEffort::as_str)
-        && let Some((_, level)) = aliases.iter().find(|(alias, _)| *alias == value)
-    {
-        let forwarded = ReasoningEffort::Named(*level);
-        if let Some(requested) = request.options.reasoning_effort.as_ref() {
-            log_rewritten_effort(request, requested, &forwarded);
-        }
-        return Some(forwarded);
-    }
-    supported_effort(request, supported)
-}
-
-fn log_rewritten_effort(
-    request: &UnifiedRequest,
-    requested: &ReasoningEffort,
-    forwarded: &ReasoningEffort,
-) {
-    if requested != forwarded {
-        debug!(
-            "reasoning_effort normalized for model `{}`: {requested:?} -> {forwarded:?}",
-            request.model
-        );
-    }
-}
-
-fn nearest_effort(
-    requested: ReasoningEffortLevel,
-    supported: &[ReasoningEffortLevel],
-) -> Option<ReasoningEffortLevel> {
-    let mut nearest = None;
-    for candidate in supported {
-        let distance = (effort_rank(*candidate) - effort_rank(requested)).abs();
-        match nearest {
-            None => nearest = Some((distance, *candidate)),
-            Some((best_distance, best_candidate))
-                if distance < best_distance
-                    || (distance == best_distance
-                        && effort_rank(*candidate) > effort_rank(best_candidate)) =>
-            {
-                nearest = Some((distance, *candidate));
-            }
-            _ => {}
-        }
-    }
-    nearest.map(|(_, candidate)| candidate)
-}
-
-fn effort_rank(effort: ReasoningEffortLevel) -> i8 {
-    match effort {
-        ReasoningEffortLevel::None => 0,
-        ReasoningEffortLevel::Minimal => 1,
-        ReasoningEffortLevel::Low => 2,
-        ReasoningEffortLevel::Medium => 3,
-        ReasoningEffortLevel::High => 4,
-        ReasoningEffortLevel::XHigh => 5,
-        ReasoningEffortLevel::Max => 6,
-    }
 }
 
 fn effort_name(effort: ReasoningEffortLevel) -> &'static str {
@@ -339,6 +367,26 @@ pub(super) fn set_top_k_field(chat_request: &mut ChatCompletionRequest, top_k: O
     if let Some(top_k) = top_k {
         chat_request.extra.insert("top_k".to_owned(), json!(top_k));
     }
+}
+
+/// Reject sampling that this model cannot honor, including source extensions.
+pub(super) fn reject_top_k(
+    request: &UnifiedRequest,
+    display_model: &str,
+) -> Result<(), ModelProfileError> {
+    if request.options.top_k.is_some()
+        || request
+            .source_extensions
+            .as_ref()
+            .and_then(|extra| extra.fields.get("top_k"))
+            .is_some_and(|value| !value.is_null())
+    {
+        return Err(unsupported_capability(
+            format!("{display_model} does not support top_k"),
+            "top_k",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn unsupported_capability(
@@ -414,178 +462,121 @@ pub(super) fn has_non_text_content(request: &UnifiedRequest) -> bool {
         })
 }
 
-/// Map a unified reasoning effort onto the Gemini level supported by 3.8/4.
-pub(super) fn gemini_level_for_effort(
-    effort: &ReasoningEffort,
-) -> Result<VertexThinkingLevel, ModelProfileError> {
-    gemini_level_for_effort_with_xhigh(effort, false)
-}
-
-/// Map a unified reasoning effort onto a Vertex level that the model accepts.
-///
-/// `XHIGH` is documented only on some Gemini 4 models; models without it clamp
-/// `xhigh` to `HIGH`, their highest supported level.
-pub(super) fn gemini_level_for_effort_with_xhigh(
-    effort: &ReasoningEffort,
-    supports_xhigh: bool,
-) -> Result<VertexThinkingLevel, ModelProfileError> {
-    match effort.as_str() {
-        Some("none" | "minimal" | "low") => Ok(VertexThinkingLevel::Low),
-        Some("medium") => Ok(VertexThinkingLevel::Medium),
-        Some("high" | "max") => Ok(VertexThinkingLevel::High),
-        Some("xhigh") if supports_xhigh => Ok(VertexThinkingLevel::Xhigh),
-        Some("xhigh") => Ok(VertexThinkingLevel::High),
-        Some(other) => Err(ModelProfileError::InvalidRequest {
-            message: format!("unsupported reasoning_effort {other} for Gemini"),
-            param: Some("reasoning_effort".to_owned()),
-        }),
-        None => Err(ModelProfileError::InvalidRequest {
-            message: "numeric reasoning_effort is not supported by Google Vertex".to_owned(),
-            param: Some("reasoning_effort".to_owned()),
-        }),
-    }
-}
-
-/// Build a Gemini thinking config for a resolved level.
-pub(super) fn gemini_thinking_config_for_level(
-    level: VertexThinkingLevel,
-    include_thoughts: Option<bool>,
-) -> VertexThinkingConfig {
-    VertexThinkingConfig {
-        thinking_budget: None,
-        thinking_level: Some(level),
-        include_thoughts: include_thoughts.or(Some(true)),
-    }
-}
-
-/// Translate a unified `thinking` object into a Gemini 3/4 thinking config.
-pub(super) fn gemini_thinking_config(
-    thinking: &Value,
-    existing_include_thoughts: Option<bool>,
-) -> Result<Option<VertexThinkingConfig>, ModelProfileError> {
-    let Some(fields) = thinking.as_object() else {
-        return Err(ModelProfileError::InvalidRequest {
-            message: "thinking must be an object".to_owned(),
-            param: Some("thinking".to_owned()),
-        });
-    };
-    let type_name = fields.get("type").and_then(Value::as_str).ok_or_else(|| {
-        ModelProfileError::InvalidRequest {
-            message: "thinking.type is required".to_owned(),
-            param: Some("thinking.type".to_owned()),
-        }
-    })?;
-    let include_thoughts = fields
-        .get("include_thoughts")
-        .or_else(|| fields.get("includeThoughts"))
-        .and_then(Value::as_bool)
-        .or(existing_include_thoughts);
-
-    let level = match type_name {
-        "enabled" => match fields.get("budget_tokens") {
-            Some(value) => {
-                let budget = value
-                    .as_i64()
-                    .ok_or_else(|| ModelProfileError::InvalidRequest {
-                        message: "thinking.budget_tokens must be an integer".to_owned(),
-                        param: Some("thinking.budget_tokens".to_owned()),
-                    })?;
-                gemini_level_for_budget(budget)?
-            }
-            None => None,
-        },
-        // Gemini has no adaptive mode; leave the model default untouched.
-        "adaptive" => None,
-        // Gemini 3+ cannot turn thinking off; low is the closest supported level.
-        "disabled" => Some(VertexThinkingLevel::Low),
-        other => {
-            return Err(ModelProfileError::InvalidRequest {
-                message: format!("unsupported thinking.type {other} for Gemini"),
-                param: Some("thinking.type".to_owned()),
-            });
-        }
-    };
-
-    if level.is_none() && include_thoughts.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(VertexThinkingConfig {
-        thinking_budget: None,
-        thinking_level: level,
-        include_thoughts,
-    }))
-}
-
-/// Apply Gemini reasoning controls to an already-encoded generateContent request.
-///
-/// An explicit `reasoning_effort` selects a supported thinking level; otherwise a
-/// `thinking` object is translated to the closest supported level. `supports_xhigh`
-/// is the model's documented `XHIGH` support.
+/// Apply the level-only reasoning rules shared by the migrated Gemini bindings.
+/// Keep the rest of the encoded request, including conversation signatures, intact.
 pub(super) fn apply_gemini_reasoning_controls(
     request: &UnifiedRequest,
-    generation: &mut VertexGenerationConfig,
-    model: &str,
+    generation: &mut Option<VertexGenerationConfig>,
+    public_model: &str,
     supports_xhigh: bool,
 ) -> Result<(), ModelProfileError> {
-    let existing_include_thoughts = generation
-        .thinking_config
-        .as_ref()
-        .and_then(|config| config.include_thoughts);
     let effort = request.options.reasoning_effort.as_ref();
-    let thinking = request.options.thinking.as_ref();
-    if effort.is_some() && is_adaptive_thinking(thinking) {
-        debug!(
-            "gemini profile: model={} ignoring adaptive thinking in favor of reasoning_effort",
-            model
-        );
+    let thinking = request
+        .options
+        .thinking
+        .as_ref()
+        .filter(|value| !value.is_null());
+    if effort.is_none() && thinking.is_none() {
+        return Ok(());
     }
-    if let Some(effort) = effort {
-        let level = gemini_level_for_effort_with_xhigh(effort, supports_xhigh)?;
-        debug!(
-            "gemini profile: model={} effort={:?} -> thinking_level={:?}",
-            model, effort, level
-        );
-        generation.thinking_config = Some(gemini_thinking_config_for_level(
-            level,
-            existing_include_thoughts,
-        ));
-    } else if let Some(thinking) = thinking {
-        generation.thinking_config = gemini_thinking_config(thinking, existing_include_thoughts)?;
+
+    let level = effort
+        .map(|value| match value.as_str() {
+            Some("low") => Ok(VertexThinkingLevel::Low),
+            Some("medium") => Ok(VertexThinkingLevel::Medium),
+            Some("high") => Ok(VertexThinkingLevel::High),
+            Some("xhigh") if supports_xhigh => Ok(VertexThinkingLevel::Xhigh),
+            Some(other) => Err(unsupported_capability(
+                format!("{public_model} does not support reasoning_effort `{other}`"),
+                "reasoning_effort",
+            )),
+            None => Err(unsupported_capability(
+                "reasoning_effort must be a supported string",
+                "reasoning_effort",
+            )),
+        })
+        .transpose()?;
+
+    let mut include_thoughts = generation
+        .as_ref()
+        .and_then(|config| config.thinking_config.as_ref())
+        .and_then(|config| config.include_thoughts);
+    if let Some(thinking) = thinking {
+        validate_thinking_modes(Some(thinking), &["enabled", "adaptive"], public_model)?;
+        if level.is_some() && !is_adaptive_thinking(Some(thinking)) {
+            return Err(ModelProfileError::InvalidRequest {
+                message: format!(
+                    "{public_model} cannot combine reasoning_effort with explicit thinking"
+                ),
+                param: Some("reasoning_effort".to_owned()),
+            });
+        }
+        for (key, value) in thinking.as_object().into_iter().flatten() {
+            match key.as_str() {
+                "type" => {}
+                "include_thoughts" | "includeThoughts" => {
+                    let param = format!("thinking.{key}");
+                    let flag =
+                        value
+                            .as_bool()
+                            .ok_or_else(|| ModelProfileError::InvalidRequest {
+                                message: format!("{param} must be a boolean"),
+                                param: Some(param.clone()),
+                            })?;
+                    if let Some(other) = thinking.get(if key == "include_thoughts" {
+                        "includeThoughts"
+                    } else {
+                        "include_thoughts"
+                    }) && other.as_bool().is_some_and(|other| other != flag)
+                    {
+                        return Err(ModelProfileError::InvalidRequest {
+                            message: "thinking include-thoughts flags conflict".to_owned(),
+                            param: Some("thinking.include_thoughts".to_owned()),
+                        });
+                    }
+                    include_thoughts = Some(flag);
+                }
+                _ => {
+                    let param = format!("thinking.{key}");
+                    return Err(unsupported_capability(
+                        format!("{public_model} cannot represent {param}"),
+                        &param,
+                    ));
+                }
+            }
+        }
+    }
+
+    if level.is_some() || include_thoughts.is_some() {
+        let include_thoughts = include_thoughts.or_else(|| level.is_some().then_some(true));
+        generation
+            .get_or_insert_with(VertexGenerationConfig::default)
+            .thinking_config = Some(VertexThinkingConfig {
+            thinking_budget: None,
+            thinking_level: level,
+            include_thoughts,
+        });
     }
     Ok(())
 }
 
-fn gemini_level_for_budget(budget: i64) -> Result<Option<VertexThinkingLevel>, ModelProfileError> {
-    match budget {
-        // Dynamic thinking is the model default; do not emit a level.
-        -1 => Ok(None),
-        // Gemini 3+ cannot disable thinking, so zero maps to the lowest level.
-        0..=1024 => Ok(Some(VertexThinkingLevel::Low)),
-        1025..=8192 => Ok(Some(VertexThinkingLevel::Medium)),
-        budget if budget > 8192 => Ok(Some(VertexThinkingLevel::High)),
-        other => Err(ModelProfileError::InvalidRequest {
-            message: format!("thinking.budget_tokens {other} is not valid for Gemini 3 or later"),
-            param: Some("thinking.budget_tokens".to_owned()),
-        }),
-    }
-}
-
-/// Clamp a Gemini output budget to the request-specific model cap.
-pub(super) fn gemini_clamp_output_tokens(
-    generation: &mut VertexGenerationConfig,
+/// Reject a caller-specified output limit above a verified model cap.
+pub(super) fn validate_gemini_output_tokens(
+    generation: Option<&VertexGenerationConfig>,
     cap: i32,
-    model: &str,
-) {
-    if let Some(tokens) = generation.max_output_tokens {
-        let clamped = tokens.min(cap);
-        if clamped != tokens {
-            debug!(
-                "gemini profile: model={} max_output_tokens {} -> {}",
-                model, tokens, clamped
-            );
-        }
-        generation.max_output_tokens = Some(clamped);
+    public_model: &str,
+) -> Result<(), ModelProfileError> {
+    if let Some(tokens) = generation.and_then(|config| config.max_output_tokens)
+        && tokens > cap
+    {
+        return Err(ModelProfileError::InvalidRequest {
+            message: format!(
+                "{public_model} supports at most {cap} output tokens for this request; requested {tokens}"
+            ),
+            param: Some("max_output_tokens".to_owned()),
+        });
     }
+    Ok(())
 }
 
 /// Whether the conversation ends with a prefilled assistant message.
@@ -629,10 +620,27 @@ pub(super) enum ClaudeEffort {
     Full,
 }
 
-/// Model-specific Claude rules applied before Bedrock Converse encoding.
+/// Verified sampling rules for a Claude Bedrock binding.
+#[derive(Clone, Copy)]
+pub(super) enum ClaudeSampling {
+    /// No additional sampling constraints are enforced here.
+    Upstream,
+    /// Extended thinking does not allow sampling changes.
+    ExtendedThinking,
+    /// The model no longer accepts explicit sampling controls.
+    Unsupported,
+    /// Fable 5 accepts temperature 1.0 and top_p in [0.99, 1.0).
+    Fable5,
+    /// Fable 5.1/5.2 accept temperature 1.0 or top_p 0.99, but not both.
+    Fable51Plus,
+}
+
+/// Model-specific Claude rules checked before Bedrock Converse encoding.
 pub(super) struct ClaudeRules {
     /// Exact public model name used for registry selection and diagnostics.
     pub model: &'static str,
+    /// Canonical upstream model ID (without an inference-profile region prefix).
+    pub deployment: &'static str,
     /// Thinking modes the model accepts.
     pub thinking: ClaudeThinking,
     /// Effort levels the model accepts.
@@ -641,33 +649,41 @@ pub(super) struct ClaudeRules {
     pub allow_disabled: bool,
     /// Whether disabled thinking is accepted only at effort high or below.
     pub disabled_effort_high_only: bool,
-    /// Whether `thinking.type=between_tools` is accepted.
+    /// Whether `thinking.type=between_tools` is accepted at high effort or below.
     pub allow_between_tools: bool,
-    /// Whether `disabled` is represented as `between_tools` (Sonnet 5.5).
-    pub between_tools_replaces_disabled: bool,
-    /// Whether forced tool choice is accepted while thinking is active.
+    /// Whether forced tool choice is accepted.
     pub allow_forced_tool_choice: bool,
     /// Whether assistant-message prefill is rejected.
     pub reject_prefill: bool,
-    /// Whether temperature and top-p must be removed from the request.
-    pub drop_sampling: bool,
+    /// Model-specific sampling validation.
+    pub sampling: ClaudeSampling,
 }
 
-/// Apply model-specific Claude rules to a unified request before encoding.
+/// Validate model-specific Claude controls without rewriting explicit values.
 pub(super) fn apply_claude_rules(
-    request: &mut UnifiedRequest,
+    request: &UnifiedRequest,
     binding: &ModelBinding,
     rules: &ClaudeRules,
 ) -> Result<(), ModelProfileError> {
+    let deployment = binding
+        .upstream_model
+        .rsplit('/')
+        .next()
+        .unwrap_or(&binding.upstream_model);
+    let deployment = ["global.", "us.", "eu.", "apac.", "jp.", "au."]
+        .iter()
+        .find_map(|prefix| deployment.strip_prefix(prefix))
+        .unwrap_or(deployment);
     if binding.upstream != Upstream::AwsBedrock
         || binding.dialect != Some(Dialect::BedrockConverse)
         || binding.public_model != rules.model
+        || deployment != rules.deployment
     {
         return Ok(());
     }
 
     if rules.reject_prefill && ends_with_assistant_prefill(request) {
-        return Err(claude_unsupported(
+        return Err(unsupported_capability(
             format!(
                 "{} does not support assistant message prefill; the conversation must end with a user turn",
                 rules.model
@@ -676,128 +692,99 @@ pub(super) fn apply_claude_rules(
         ));
     }
 
-    normalize_claude_effort(request, rules)?;
-    normalize_claude_thinking(request, rules)?;
-    normalize_claude_sampling(request, rules);
-    normalize_claude_tool_choice(request, rules)?;
+    validate_claude_effort(request, rules)?;
+    validate_claude_thinking(request, rules)?;
+    validate_claude_sampling(request, rules)?;
+    validate_claude_tool_choice(request, rules)?;
     Ok(())
 }
 
-fn normalize_claude_effort(
-    request: &mut UnifiedRequest,
+fn validate_claude_effort(
+    request: &UnifiedRequest,
     rules: &ClaudeRules,
 ) -> Result<(), ModelProfileError> {
-    let mapped: &'static str = {
-        let Some(effort) = request.options.reasoning_effort.as_ref() else {
-            return Ok(());
-        };
-        if rules.effort == ClaudeEffort::None {
-            return Err(claude_unsupported(
+    use ReasoningEffortLevel::{High, Low, Max, Medium, XHigh};
+
+    let Some(effort) = request.options.reasoning_effort.as_ref() else {
+        return Ok(());
+    };
+    let supported: &[ReasoningEffortLevel] = match rules.effort {
+        ClaudeEffort::None => {
+            return Err(unsupported_capability(
                 format!("{} does not support reasoning_effort", rules.model),
                 "reasoning_effort",
             ));
         }
-        let Some(effort) = effort.as_str() else {
-            return Err(claude_invalid(
-                "numeric reasoning_effort is not supported by Bedrock Converse",
-                "reasoning_effort",
-            ));
-        };
-        match effort {
-            "none" | "minimal" | "low" => "low",
-            "medium" => "medium",
-            "high" => "high",
-            "xhigh" if rules.effort == ClaudeEffort::Full => "xhigh",
-            "xhigh" => "max",
-            "max" => "max",
-            other => {
-                return Err(claude_invalid(
-                    format!("unsupported reasoning_effort {other} for {}", rules.model),
-                    "reasoning_effort",
-                ));
-            }
-        }
+        ClaudeEffort::UpToMax => &[Low, Medium, High, Max],
+        ClaudeEffort::Full => &[Low, Medium, High, XHigh, Max],
     };
-
-    debug!(
-        "claude profile: model={} reasoning_effort -> {mapped}",
-        rules.model
-    );
-    request.options.reasoning_effort = Some(mapped.into());
-    Ok(())
+    if matches!(effort, ReasoningEffort::Numeric(_)) {
+        return Err(claude_invalid(
+            "numeric reasoning_effort is not supported by Bedrock Converse",
+            "reasoning_effort",
+        ));
+    }
+    validate_named_effort(Some(effort), supported, rules.model)
 }
 
-fn normalize_claude_thinking(
-    request: &mut UnifiedRequest,
+fn validate_claude_thinking(
+    request: &UnifiedRequest,
     rules: &ClaudeRules,
 ) -> Result<(), ModelProfileError> {
-    let Some(thinking) = request.options.thinking.clone() else {
+    let Some(thinking) = request.options.thinking.as_ref() else {
         return Ok(());
     };
     let Some(fields) = thinking.as_object() else {
         return Err(claude_invalid("thinking must be an object", "thinking"));
     };
-    let Some(type_name) = fields.get("type").and_then(Value::as_str) else {
+    let Some(mode) = fields.get("type").and_then(Value::as_str) else {
         return Err(claude_invalid("thinking.type is required", "thinking.type"));
     };
-    let display = claude_display(fields)?;
-    let mut normalized = json!({"type": type_name});
-
-    match type_name {
-        "enabled" => {
-            if rules.thinking == ClaudeThinking::AdaptiveOnly {
-                debug!(
-                    "claude profile: model={} thinking.type enabled -> adaptive",
-                    rules.model
-                );
-                normalized = json!({"type": "adaptive"});
-            } else {
-                let budget = claude_budget(fields, request.options.max_output_tokens)?;
-                normalized["budget_tokens"] = json!(budget);
-            }
+    match mode {
+        "enabled" if rules.thinking != ClaudeThinking::AdaptiveOnly => {
+            claude_budget(fields, request.options.max_output_tokens)?
         }
-        "adaptive" => {
-            if rules.thinking == ClaudeThinking::ExtendedOnly {
-                return Err(claude_unsupported(
-                    format!("{} does not support adaptive thinking", rules.model),
-                    "thinking.type",
-                ));
-            }
+        "adaptive" if rules.thinking != ClaudeThinking::ExtendedOnly => {
+            reject_claude_budget(fields, rules)?
+        }
+        "disabled" if rules.allow_disabled => {
             reject_claude_budget(fields, rules)?;
-        }
-        "disabled" => {
-            if rules.between_tools_replaces_disabled {
-                reject_claude_budget(fields, rules)?;
-                normalized = json!({"type": "between_tools"});
-            } else if !rules.allow_disabled {
-                return Err(claude_unsupported(
-                    format!("{} cannot disable thinking", rules.model),
-                    "thinking.type",
-                ));
-            } else {
-                reject_claude_budget(fields, rules)?;
-                if rules.disabled_effort_high_only && claude_effort_is_high_or_above(request) {
-                    return Err(claude_unsupported(
-                        format!(
-                            "{} accepts thinking.type=disabled only at effort high or below",
-                            rules.model
-                        ),
-                        "thinking.type",
-                    ));
-                }
-            }
-        }
-        "between_tools" => {
-            if !rules.allow_between_tools {
-                return Err(claude_unsupported(
+            if rules.disabled_effort_high_only && claude_effort_exceeds_high(request) {
+                return Err(unsupported_capability(
                     format!(
-                        "{} does not support thinking.type=between_tools",
+                        "{} accepts thinking.type=disabled only at effort high or below",
                         rules.model
                     ),
                     "thinking.type",
                 ));
             }
-            reject_claude_budget(fields, rules)?;
+        }
+        "between_tools" if rules.allow_between_tools => {
+            if claude_effort_exceeds_high(request) {
+                return Err(unsupported_capability(
+                    format!(
+                        "{} accepts thinking.type=between_tools only at effort high or below",
+                        rules.model
+                    ),
+                    "thinking.type",
+                ));
+            }
+            if let Some(field) = fields.keys().filter(|key| key.as_str() != "type").min() {
+                let param = format!("thinking.{field}");
+                return Err(unsupported_capability(
+                    format!(
+                        "{} does not support {param} with thinking.type=between_tools",
+                        rules.model
+                    ),
+                    &param,
+                ));
+            }
+        }
+        "enabled" | "adaptive" | "disabled" | "between_tools" => {
+            return Err(unsupported_capability(
+                format!("{} does not support thinking.type `{mode}`", rules.model),
+                "thinking.type",
+            ));
         }
         other => {
             return Err(claude_invalid(
@@ -806,42 +793,87 @@ fn normalize_claude_thinking(
             ));
         }
     }
-
-    if matches!(type_name, "enabled" | "adaptive")
-        && let Some(display) = display
-    {
-        normalized["display"] = json!(display);
+    if fields.contains_key("display") && mode == "disabled" {
+        return Err(unsupported_capability(
+            "thinking.display is not available when thinking is disabled",
+            "thinking.display",
+        ));
     }
-    // The Bedrock Converse dialect decides whether the binding policy is
-    // supported for the exact upstream model and adds its required beta field.
-    if let Some(block_binding) = fields.get("block_binding") {
-        normalized["block_binding"] = block_binding.clone();
-    }
-    request.options.thinking = Some(normalized);
+    // The Bedrock dialect handles model-scoped thinking block binding and betas.
+    // Other native fields are passed unchanged for the upstream to validate.
     Ok(())
 }
 
-fn normalize_claude_sampling(request: &mut UnifiedRequest, rules: &ClaudeRules) {
-    let thinking_active = request
-        .options
-        .thinking
-        .as_ref()
-        .and_then(|thinking| thinking.get("type"))
-        .and_then(Value::as_str)
-        .is_some_and(|kind| matches!(kind, "enabled" | "adaptive" | "between_tools"));
-
-    if rules.drop_sampling {
-        request.options.temperature = None;
-        request.options.top_p = None;
-        request.options.top_k = None;
-    } else if thinking_active {
-        request.options.temperature = Some(1.0);
-        request.options.top_p = None;
-        request.options.top_k = None;
+fn validate_claude_sampling(
+    request: &UnifiedRequest,
+    rules: &ClaudeRules,
+) -> Result<(), ModelProfileError> {
+    let temperature = request.options.temperature;
+    let top_p = request.options.top_p;
+    let unsupported = |param| {
+        unsupported_capability(
+            format!("{} does not support {param} for this request", rules.model),
+            param,
+        )
+    };
+    match rules.sampling {
+        ClaudeSampling::Upstream => {}
+        ClaudeSampling::ExtendedThinking => {
+            let mode = request
+                .options
+                .thinking
+                .as_ref()
+                .and_then(|thinking| thinking.get("type"))
+                .and_then(Value::as_str);
+            if mode == Some("enabled") {
+                if temperature.is_some_and(|value| value != 1.0) {
+                    return Err(unsupported("temperature"));
+                }
+                if top_p.is_some() {
+                    return Err(unsupported("top_p"));
+                }
+                reject_top_k(request, rules.model)?;
+            }
+        }
+        ClaudeSampling::Unsupported => {
+            if temperature.is_some() {
+                return Err(unsupported("temperature"));
+            }
+            if top_p.is_some() {
+                return Err(unsupported("top_p"));
+            }
+            reject_top_k(request, rules.model)?;
+        }
+        ClaudeSampling::Fable5 | ClaudeSampling::Fable51Plus => {
+            if temperature.is_some_and(|value| value != 1.0) {
+                return Err(unsupported("temperature"));
+            }
+            let valid_top_p = |value| match rules.sampling {
+                ClaudeSampling::Fable5 => (0.99..1.0).contains(&value),
+                _ => value == 0.99,
+            };
+            if top_p.is_some_and(|value| !valid_top_p(value)) {
+                return Err(unsupported("top_p"));
+            }
+            if matches!(rules.sampling, ClaudeSampling::Fable51Plus)
+                && temperature.is_some()
+                && top_p.is_some()
+            {
+                return Err(claude_invalid(
+                    format!(
+                        "{} does not accept temperature and top_p together",
+                        rules.model
+                    ),
+                    "top_p",
+                ));
+            }
+            reject_top_k(request, rules.model)?;
+        }
     }
+    Ok(())
 }
 
-fn normalize_claude_tool_choice(
+fn validate_claude_tool_choice(
     request: &UnifiedRequest,
     rules: &ClaudeRules,
 ) -> Result<(), ModelProfileError> {
@@ -852,7 +884,7 @@ fn normalize_claude_tool_choice(
         request.tool_choice.as_ref(),
         Some(UnifiedToolChoice::Required | UnifiedToolChoice::Function(_))
     ) {
-        return Err(claude_unsupported(
+        return Err(unsupported_capability(
             format!("{} rejects forced tool_choice", rules.model),
             "tool_choice",
         ));
@@ -860,22 +892,10 @@ fn normalize_claude_tool_choice(
     Ok(())
 }
 
-fn claude_display(fields: &Map<String, Value>) -> Result<Option<String>, ModelProfileError> {
-    match fields.get("display").and_then(Value::as_str) {
-        None => Ok(None),
-        Some(display @ ("summarized" | "omitted")) => Ok(Some(display.to_owned())),
-        Some("updates") => Ok(None),
-        Some(other) => Err(claude_invalid(
-            format!("thinking.display {other} is not accepted; only summarized/omitted"),
-            "thinking.display",
-        )),
-    }
-}
-
 fn claude_budget(
     fields: &Map<String, Value>,
     max_output_tokens: Option<i64>,
-) -> Result<u64, ModelProfileError> {
+) -> Result<(), ModelProfileError> {
     let budget = fields
         .get("budget_tokens")
         .and_then(Value::as_u64)
@@ -897,7 +917,7 @@ fn claude_budget(
             "thinking.budget_tokens",
         ));
     }
-    Ok(budget)
+    Ok(())
 }
 
 fn reject_claude_budget(
@@ -916,7 +936,7 @@ fn reject_claude_budget(
     Ok(())
 }
 
-fn claude_effort_is_high_or_above(request: &UnifiedRequest) -> bool {
+fn claude_effort_exceeds_high(request: &UnifiedRequest) -> bool {
     request
         .options
         .reasoning_effort
@@ -932,19 +952,12 @@ fn claude_invalid(message: impl Into<String>, param: &str) -> ModelProfileError 
     }
 }
 
-fn claude_unsupported(message: impl Into<String>, param: &str) -> ModelProfileError {
-    ModelProfileError::UnsupportedCapability {
-        message: message.into(),
-        param: Some(param.to_owned()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::models::ModelProfileError;
-    use crate::provider::{ReasoningEffort, ReasoningEffortLevel, UnifiedRequest};
+    use crate::provider::{ReasoningEffort, ReasoningEffortLevel};
 
-    use super::{aliased_supported_effort, supported_effort, validate_named_effort};
+    use super::validate_named_effort;
 
     #[test]
     fn validate_named_effort_accepts_supported_or_unclassified_values() {
@@ -974,71 +987,6 @@ mod tests {
                     .to_owned(),
                 param: Some("reasoning_effort".to_owned()),
             })
-        );
-    }
-
-    #[test]
-    fn supported_effort_maps_unsupported_names_to_nearest_and_breaks_ties_upward() {
-        let supported = [
-            ReasoningEffortLevel::None,
-            ReasoningEffortLevel::Low,
-            ReasoningEffortLevel::Medium,
-            ReasoningEffortLevel::High,
-            ReasoningEffortLevel::XHigh,
-            ReasoningEffortLevel::Max,
-        ];
-        let mut request = UnifiedRequest::default();
-        request.options.reasoning_effort = Some("minimal".into());
-
-        let effort = supported_effort(&request, &supported).expect("effort present");
-        assert_eq!(effort.as_str(), Some("low"));
-    }
-
-    #[test]
-    fn preserves_numeric_and_unknown_effort_values() {
-        let supported = [ReasoningEffortLevel::Low, ReasoningEffortLevel::High];
-        let mut request = UnifiedRequest::default();
-        request.options.reasoning_effort = Some("provider-specific".into());
-        let effort = supported_effort(&request, &supported).expect("effort present");
-        assert_eq!(effort.as_str(), Some("provider-specific"));
-
-        request.options.reasoning_effort = Some(ReasoningEffort::Numeric(7.into()));
-        assert_eq!(
-            supported_effort(&request, &supported),
-            Some(ReasoningEffort::Numeric(7.into()))
-        );
-    }
-
-    #[test]
-    fn aliases_resolve_before_nearest_effort_mapping() {
-        let supported = [
-            ReasoningEffortLevel::Low,
-            ReasoningEffortLevel::High,
-            ReasoningEffortLevel::Max,
-        ];
-        let aliases = [("ultra", ReasoningEffortLevel::Max)];
-        let mut request = UnifiedRequest::default();
-        request.options.reasoning_effort = Some("ultra".into());
-        let effort =
-            aliased_supported_effort(&request, &supported, &aliases).expect("effort present");
-        assert_eq!(effort.as_str(), Some("max"));
-
-        request.options.reasoning_effort = Some("minimal".into());
-        let effort =
-            aliased_supported_effort(&request, &supported, &aliases).expect("effort present");
-        assert_eq!(effort.as_str(), Some("low"));
-    }
-
-    #[test]
-    fn omitted_effort_stays_omitted() {
-        let supported = [ReasoningEffortLevel::Low, ReasoningEffortLevel::High];
-        assert_eq!(
-            supported_effort(&UnifiedRequest::default(), &supported),
-            None
-        );
-        assert_eq!(
-            aliased_supported_effort(&UnifiedRequest::default(), &supported, &[]),
-            None
         );
     }
 }

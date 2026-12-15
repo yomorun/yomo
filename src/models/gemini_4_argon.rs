@@ -5,12 +5,10 @@
 //! - <https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-argon>
 //!
 //! Binding: Google Vertex / Gemini generateContent.
-//! Reasoning effort: low, medium, high; `none`/`minimal` map to low, `xhigh`/`max` to high.
-//! Thinking: only `thinkingLevel`; `enabled`/budget values map to a level.
+//! Reasoning effort: low, medium, high; other levels are rejected.
+//! Thinking: only `thinkingLevel`; explicit token budgets and disabled thinking are rejected.
 //! Output: capped at 65,536 tokens streaming and 32,768 tokens non-streaming.
 //! Conversation: assistant-message prefill is rejected.
-
-use log::debug;
 
 use crate::dialects::Dialect;
 use crate::dialects::google_vertex::types::VertexGenerateContentRequest;
@@ -20,8 +18,7 @@ use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
 use super::profile_support::{
-    ends_with_assistant_prefill, gemini_clamp_output_tokens, gemini_level_for_effort,
-    gemini_thinking_config, gemini_thinking_config_for_level, is_adaptive_thinking,
+    apply_gemini_reasoning_controls, ends_with_assistant_prefill, validate_gemini_output_tokens,
 };
 
 const GEMINI_4_ARGON_MODEL: &str = "gemini-4-argon";
@@ -50,52 +47,22 @@ impl ModelProfile for Gemini4ArgonProfile {
             });
         }
 
-        let Some(generation) = dialect_request.generation_config.as_mut() else {
-            return Ok(());
-        };
-        let existing_include_thoughts = generation
-            .thinking_config
-            .as_ref()
-            .and_then(|config| config.include_thoughts);
-
-        let effort = request.options.reasoning_effort.as_ref();
-        let thinking = request.options.thinking.as_ref();
-        if effort.is_some() && thinking.is_some() && !is_adaptive_thinking(thinking) {
-            return Err(ModelProfileError::InvalidRequest {
-                message: format!(
-                    "{GEMINI_4_ARGON_MODEL} accepts only one of reasoning_effort or thinking"
-                ),
-                param: Some("reasoning_effort".to_owned()),
-            });
-        }
-        if effort.is_some() && is_adaptive_thinking(thinking) {
-            debug!(
-                "gemini profile: model={} ignoring adaptive thinking in favor of reasoning_effort",
-                GEMINI_4_ARGON_MODEL
-            );
-        }
-        if let Some(effort) = effort {
-            let level = gemini_level_for_effort(effort)?;
-            debug!(
-                "gemini profile: model={} effort={:?} -> thinking_level={:?}",
-                GEMINI_4_ARGON_MODEL, effort, level
-            );
-            generation.thinking_config = Some(gemini_thinking_config_for_level(
-                level,
-                existing_include_thoughts,
-            ));
-        } else if let Some(thinking) = thinking {
-            generation.thinking_config =
-                gemini_thinking_config(thinking, existing_include_thoughts)?;
-        }
-
         let cap = if request.controls.stream.unwrap_or(false) {
             MAX_OUTPUT_TOKENS
         } else {
             NON_STREAM_MAX_OUTPUT_TOKENS
         };
-        gemini_clamp_output_tokens(generation, cap, GEMINI_4_ARGON_MODEL);
-        Ok(())
+        validate_gemini_output_tokens(
+            dialect_request.generation_config.as_ref(),
+            cap,
+            &binding.public_model,
+        )?;
+        apply_gemini_reasoning_controls(
+            request,
+            &mut dialect_request.generation_config,
+            &binding.public_model,
+            false,
+        )
     }
 }
 
@@ -153,13 +120,9 @@ mod tests {
     #[test]
     fn maps_documented_effort_levels_to_argon_levels() {
         for (effort, expected) in [
-            ("none", VertexThinkingLevel::Low),
-            ("minimal", VertexThinkingLevel::Low),
             ("low", VertexThinkingLevel::Low),
             ("medium", VertexThinkingLevel::Medium),
             ("high", VertexThinkingLevel::High),
-            ("xhigh", VertexThinkingLevel::High),
-            ("max", VertexThinkingLevel::High),
         ] {
             let request = chat_request(json!({
                 "model": "gemini-4-argon",
@@ -184,27 +147,30 @@ mod tests {
     }
 
     #[test]
-    fn caps_non_streaming_output_but_allows_streaming() {
-        for (stream, expected) in [(false, 32_768), (true, 65_536)] {
-            let request = chat_request(json!({
-                "model": "gemini-4-argon",
-                "messages": [{"role": "user", "content": "hello"}],
-                "max_tokens": 100_000,
-                "stream": stream
-            }));
-            let mut body = base_body(Some(100_000));
-            Gemini4ArgonProfile
-                .adapt_gemini_generate_content_request(
+    fn enforces_stream_specific_output_limit_without_clamping() {
+        for (stream, cap) in [(false, 32_768), (true, 65_536)] {
+            for (requested, valid) in [(cap, true), (cap + 1, false)] {
+                let request = chat_request(
+                    json!({"model":"gemini-4-argon","messages":[{"role":"user","content":"hello"}],"max_tokens":requested,"stream":stream}),
+                );
+                let mut body = base_body(Some(requested));
+                let result = Gemini4ArgonProfile.adapt_gemini_generate_content_request(
                     &request,
                     &binding("gemini-4-argon"),
                     &mut body,
-                )
-                .expect("clamp output");
-            assert_eq!(
-                body.generation_config.expect("config").max_output_tokens,
-                Some(expected),
-                "stream={stream}"
-            );
+                );
+                if valid {
+                    result.expect("limit is inclusive");
+                } else {
+                    assert!(
+                        matches!(result, Err(ModelProfileError::InvalidRequest { param: Some(param), .. }) if param == "max_output_tokens")
+                    );
+                }
+                assert_eq!(
+                    body.generation_config.expect("config").max_output_tokens,
+                    Some(requested)
+                );
+            }
         }
     }
 

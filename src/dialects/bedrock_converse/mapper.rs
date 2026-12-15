@@ -338,11 +338,10 @@ const BEDROCK_THINKING_BLOCK_BINDING_MODELS: [&str; 7] = [
     "claude-sonnet-5-5",
 ];
 
-/// Build generic Claude extension fields for models without a profile.
+/// Build Claude extension fields for Bedrock Converse.
 ///
-/// Registered Claude profiles normalize thinking modes, effort, and sampling
-/// before this point; unregistered Claude models pass their reasoning controls
-/// through unchanged except for Bedrock's model-scoped thinking block binding.
+/// Profiles validate model-specific constraints before encoding. Bedrock
+/// inference config carries temperature and top-p, while top-k is an extension.
 pub fn additional_model_request_fields(
     request: &UnifiedRequest,
     bedrock_model: &str,
@@ -358,6 +357,23 @@ fn passthrough_claude_fields(
     bedrock_model: &str,
 ) -> Result<Option<Document>, String> {
     let mut fields = Map::new();
+    let extension_top_k = request
+        .source_extensions
+        .as_ref()
+        .and_then(|extensions| extensions.fields.get("top_k"))
+        .filter(|value| !value.is_null());
+    if let Some(value) = request
+        .options
+        .top_k
+        .or_else(|| extension_top_k.and_then(Value::as_i64))
+    {
+        if value < 0 {
+            return Err("top_k must be a non-negative integer".to_owned());
+        }
+        fields.insert("top_k".into(), json!(value));
+    } else if extension_top_k.is_some() {
+        return Err("top_k must be a non-negative integer".to_owned());
+    }
     if let Some(effort) = request
         .options
         .reasoning_effort
@@ -1514,6 +1530,61 @@ mod tests {
         UnifiedInputItem, UnifiedMessageBoundary, UnifiedSourceExtensions, UnifiedSourceProtocol,
         UnifiedTool,
     };
+
+    #[test]
+    fn shared_claude_profiles_encode_explicit_sampling_and_reasoning_without_rewriting() {
+        use crate::api::request_from_value;
+        use crate::dialects::Dialect;
+        use crate::models::ModelProfileRegistry;
+        use crate::serve_config::ModelBinding;
+        use crate::upstreams::Upstream;
+
+        let profiles = ModelProfileRegistry::default();
+        for (model, temperature, top_p, top_k) in [
+            ("claude-fable-5-2", Some(1.0), None, None),
+            ("claude-fable-5-2", None, Some(0.99), None),
+            ("claude-fable-5", None, Some(0.995), None),
+            ("claude-opus-5-5", None, None, Some(40)),
+        ] {
+            let mut request = request_from_value(
+                &json!({"model":model, "messages":[{"role":"user","content":"hello"}],
+                   "temperature":temperature, "top_p":top_p, "top_k":top_k,
+                   "thinking":{"type":"adaptive","display":"summarized"}, "reasoning_effort":"high"}),
+                UnifiedSourceProtocol::ChatCompletions,
+            ).expect("parse Chat request");
+            let binding = ModelBinding {
+                public_model: model.to_owned(),
+                model: model.to_owned(),
+                provider: "bedrock".to_owned(),
+                upstream: Upstream::AwsBedrock,
+                upstream_model: format!("global.anthropic.{model}"),
+                dialect: Some(Dialect::BedrockConverse),
+                label: model.to_owned(),
+            };
+            profiles
+                .resolve(model)
+                .adapt_bedrock_request(&mut request, &binding)
+                .expect("accept documented or upstream-validated sampling");
+            let inference = unified_to_converse_request(&request)
+                .expect("encode Converse request")
+                .inference;
+            assert_eq!(
+                inference.temperature(),
+                temperature.map(|value| value as f32)
+            );
+            assert_eq!(inference.top_p(), top_p.map(|value| value as f32));
+            let fields = additional_model_request_fields(&request, &binding.upstream_model)
+                .expect("encode additional fields")
+                .expect("thinking and effort are present");
+            let body = document_to_json_value(&fields);
+            assert_eq!(body["output_config"]["effort"], "high");
+            assert_eq!(
+                body["thinking"],
+                json!({"type":"adaptive","display":"summarized"})
+            );
+            assert_eq!(body.get("top_k").and_then(Value::as_i64), top_k);
+        }
+    }
 
     #[test]
     fn unmapped_claude_routes_strip_unsupported_binding_but_pass_other_controls() {

@@ -79,13 +79,8 @@ impl BedrockConverseProvider {
 
         let mut bedrock_request =
             unified_to_converse_request(request).map_err(Self::invalid_request)?;
-        let profile_model = self
-            .binding
-            .as_ref()
-            .map(|binding| binding.public_model.as_str())
-            .unwrap_or(&self.bedrock_model);
         bedrock_request.additional_model_request_fields =
-            mapper::additional_model_request_fields(request, profile_model)
+            mapper::additional_model_request_fields(request, &self.bedrock_model)
                 .map_err(Self::invalid_request)?;
         Ok(bedrock_request)
     }

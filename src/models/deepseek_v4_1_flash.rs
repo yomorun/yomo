@@ -2,30 +2,18 @@
 //!
 //! Source: <https://ark.volcengine.com/region:cn-beijing/docs/deep-thinking>
 //!
-//! Binding: Volcengine Ark / Chat Completions.
-//! Reasoning effort: low, high, max; `ultra` is an alias for `max`.
-//! Thinking: enabled or disabled; raw thinking options are preserved.
+//! Binding: Volcengine Ark / Chat Completions deployment `deepseek-v4-1-flash-261017`.
+//! Reasoning effort: none, low, high, max; `ultra` is a documented alias for
+//! `max`. Other standard levels are rejected.
+//! Thinking: enabled or disabled; conflicting explicit controls are rejected.
 
 use crate::models::{ModelProfile, ModelProfileError};
 use crate::openai_types::ChatCompletionRequest;
-use crate::provider::{ReasoningEffortLevel, UnifiedRequest};
+use crate::provider::{ReasoningEffort, ReasoningEffortLevel, UnifiedRequest};
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
-use super::profile_support::{
-    aliased_supported_effort, is_chat_binding, preserve_raw_thinking, to_chat_request_with_effort,
-    validate_thinking_modes,
-};
-
-/// DeepSeek V4.1 documents `low`, `high`, and `max` reasoning effort.
-const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[
-    ReasoningEffortLevel::Low,
-    ReasoningEffortLevel::High,
-    ReasoningEffortLevel::Max,
-];
-
-/// Provider-specific spellings accepted for this model.
-const EFFORT_ALIASES: &[(&str, ReasoningEffortLevel)] = &[("ultra", ReasoningEffortLevel::Max)];
+use super::profile_support::{is_chat_binding, to_deepseek_v4_chat_request};
 
 /// DeepSeek V4.1 Flash profile for its exact public model name.
 pub struct DeepseekV41FlashProfile;
@@ -36,18 +24,24 @@ impl ModelProfile for DeepseekV41FlashProfile {
         request: &UnifiedRequest,
         binding: &ModelBinding,
     ) -> Result<Option<ChatCompletionRequest>, ModelProfileError> {
-        if !is_chat_binding(binding, Upstream::VolcengineArk) {
+        if !is_chat_binding(binding, Upstream::VolcengineArk)
+            || !binding
+                .upstream_model
+                .eq_ignore_ascii_case("deepseek-v4-1-flash-261017")
+        {
             return Ok(None);
         }
 
-        validate_thinking_modes(
-            request.options.thinking.as_ref(),
-            &["enabled", "disabled"],
-            "DeepSeek V4.1 Flash",
-        )?;
-        let effort = aliased_supported_effort(request, SUPPORTED_EFFORTS, EFFORT_ALIASES);
-        let mut chat_request = to_chat_request_with_effort(request, effort)?;
-        preserve_raw_thinking(request, &mut chat_request);
+        let mut chat_request = to_deepseek_v4_chat_request(request, &binding.public_model)?;
+        // Ark documents this as an alias, not a nearest-level fallback.
+        if chat_request
+            .reasoning_effort
+            .as_ref()
+            .and_then(|effort| effort.as_str())
+            == Some("ultra")
+        {
+            chat_request.reasoning_effort = Some(ReasoningEffort::Named(ReasoningEffortLevel::Max));
+        }
         Ok(Some(chat_request))
     }
 }
@@ -76,12 +70,9 @@ mod tests {
             label: "volcengine.cn.deepseek-v4.1-flash".to_owned(),
         };
         for (input, expected) in [
-            ("none", "low"),
-            ("minimal", "low"),
+            ("none", "none"),
             ("low", "low"),
-            ("medium", "high"),
             ("high", "high"),
-            ("xhigh", "max"),
             ("max", "max"),
             ("ultra", "max"),
             ("vendor-specific", "vendor-specific"),

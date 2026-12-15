@@ -296,16 +296,15 @@ impl ModelProfileRegistry {
 
     /// Create a registry with built-in model profiles and default conversion behavior.
     pub fn new() -> Self {
-        let mut profiles: HashMap<String, Arc<dyn ModelProfile>> = HashMap::new();
+        let mut registry = Self::empty();
+        let profiles = &mut registry.profiles;
         profiles.insert(
             "glm-5.3-flash".to_owned(),
             Arc::new(glm_5_3_flash::Glm53FlashProfile),
         );
+        profiles.insert("hy4-flash".to_owned(), Arc::new(hy4_flash::Hy4FlashProfile));
+        profiles.insert("glm-5.2".to_owned(), Arc::new(glm_5_2::Glm52Profile));
         profiles.insert("glm-5.3".to_owned(), Arc::new(glm_5_3::Glm53Profile));
-        profiles.insert("gpt-5.5".to_owned(), Arc::new(gpt_5_5::PROFILE));
-        profiles.insert("gpt-5.4".to_owned(), Arc::new(gpt_5_4::PROFILE));
-        profiles.insert("gpt-5.4-mini".to_owned(), Arc::new(gpt_5_4_mini::PROFILE));
-        profiles.insert("gpt-5.4-nano".to_owned(), Arc::new(gpt_5_4_nano::PROFILE));
         profiles.insert("gpt-5.3-codex".to_owned(), Arc::new(gpt_5_3_codex::PROFILE));
         profiles.insert("gpt-5.2-codex".to_owned(), Arc::new(gpt_5_2_codex::PROFILE));
         profiles.insert("gpt-5.1-codex".to_owned(), Arc::new(gpt_5_1_codex::PROFILE));
@@ -318,14 +317,45 @@ impl ModelProfileRegistry {
         profiles.insert("gpt-5.6-terra".to_owned(), Arc::new(gpt_5_6_terra::PROFILE));
         profiles.insert("gpt-6-astra".to_owned(), Arc::new(gpt_6_astra::PROFILE));
         profiles.insert("gpt-6-sol".to_owned(), Arc::new(gpt_6_sol::PROFILE));
-        profiles.insert(
-            "gpt-6-luna".to_owned(),
-            Arc::new(gpt_6_luna::Gpt6LunaProfile),
-        );
         profiles.insert("gpt-6.1-sol".to_owned(), Arc::new(gpt_6_1_sol::PROFILE));
         profiles.insert("gpt-6.1-terra".to_owned(), Arc::new(gpt_6_1_terra::PROFILE));
         profiles.insert("gpt-6.2-astra".to_owned(), Arc::new(gpt_6_astra::PROFILE));
         profiles.insert("gpt-6.2-sol".to_owned(), Arc::new(gpt_6_1_sol::PROFILE));
+        profiles.insert("gpt-5.5".to_owned(), Arc::new(gpt_5_5::PROFILE));
+        profiles.insert("gpt-5.4".to_owned(), Arc::new(gpt_5_4::PROFILE));
+        profiles.insert("gpt-5.4-mini".to_owned(), Arc::new(gpt_5_4_mini::PROFILE));
+        profiles.insert("gpt-5.4-nano".to_owned(), Arc::new(gpt_5_4_nano::PROFILE));
+        profiles.insert("gpt-6-luna".to_owned(), Arc::new(gpt_6_luna::PROFILE));
+        profiles.insert(
+            "deepseek-v4.1-flash".to_owned(),
+            Arc::new(deepseek_v4_1_flash::DeepseekV41FlashProfile),
+        );
+        profiles.insert(
+            "deepseek-v4-flash".to_owned(),
+            Arc::new(deepseek_v4_flash::DeepseekV4FlashProfile),
+        );
+        let deepseek_v4_pro: Arc<dyn ModelProfile> =
+            Arc::new(deepseek_v4_pro::DeepseekV4ProProfile);
+        profiles.insert("deepseek-v4-pro".to_owned(), Arc::clone(&deepseek_v4_pro));
+        profiles.insert("deepseek-v4-pro-0813".to_owned(), deepseek_v4_pro);
+        profiles.insert(
+            "deepseek-v4-flash-vision-exp".to_owned(),
+            Arc::new(deepseek_v4_flash_vision_exp::DeepseekV4FlashVisionExpProfile),
+        );
+        profiles.insert("kimi-k3".to_owned(), Arc::new(kimi_k3::KimiK3Profile));
+        profiles.insert(
+            "kimi-k2.8-preview".to_owned(),
+            Arc::new(kimi_k2_8_preview::KimiK28PreviewProfile),
+        );
+        profiles.insert("kimi-k2.6".to_owned(), Arc::new(kimi_k2_6::KimiK26Profile));
+        profiles.insert(
+            "minimax-m3".to_owned(),
+            Arc::new(minimax_m3::MinimaxM3Profile),
+        );
+        profiles.insert(
+            "minimax-m2.7".to_owned(),
+            Arc::new(minimax_m2_7::MinimaxM27Profile),
+        );
         let gemini_38_flash: Arc<dyn ModelProfile> =
             Arc::new(gemini_3_8_flash::Gemini38FlashProfile);
         for public_model in [
@@ -410,42 +440,7 @@ impl ModelProfileRegistry {
         for (public_model, profile) in claude_profiles {
             profiles.insert(public_model.to_owned(), profile);
         }
-        profiles.insert(
-            "deepseek-v4.1-flash".to_owned(),
-            Arc::new(deepseek_v4_1_flash::DeepseekV41FlashProfile),
-        );
-        profiles.insert(
-            "deepseek-v4-flash".to_owned(),
-            Arc::new(deepseek_v4_flash::DeepseekV4FlashProfile),
-        );
-        let deepseek_v4_pro: Arc<dyn ModelProfile> =
-            Arc::new(deepseek_v4_pro::DeepseekV4ProProfile);
-        profiles.insert("deepseek-v4-pro".to_owned(), Arc::clone(&deepseek_v4_pro));
-        profiles.insert("deepseek-v4-pro-0813".to_owned(), deepseek_v4_pro);
-        profiles.insert("glm-5.2".to_owned(), Arc::new(glm_5_2::Glm52Profile));
-        profiles.insert(
-            "deepseek-v4-flash-vision-exp".to_owned(),
-            Arc::new(deepseek_v4_flash_vision_exp::DeepseekV4FlashVisionExpProfile),
-        );
-        profiles.insert("kimi-k3".to_owned(), Arc::new(kimi_k3::KimiK3Profile));
-        profiles.insert(
-            "kimi-k2.8-preview".to_owned(),
-            Arc::new(kimi_k2_8_preview::KimiK28PreviewProfile),
-        );
-        profiles.insert("kimi-k2.6".to_owned(), Arc::new(kimi_k2_6::KimiK26Profile));
-        profiles.insert(
-            "minimax-m3".to_owned(),
-            Arc::new(minimax_m3::MinimaxM3Profile),
-        );
-        profiles.insert(
-            "minimax-m2.7".to_owned(),
-            Arc::new(minimax_m2_7::MinimaxM27Profile),
-        );
-        profiles.insert("hy4-flash".to_owned(), Arc::new(hy4_flash::Hy4FlashProfile));
-        Self {
-            profiles,
-            default: Arc::new(DefaultModelProfile),
-        }
+        registry
     }
 
     /// Register a profile for one exact public model name.
@@ -703,152 +698,206 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_resolves_both_deepseek_v4_pro_public_names() {
+    fn deepseek_profiles_apply_only_to_known_upstream_deployments() {
+        let cases = [
+            (
+                "deepseek-v4-flash",
+                Upstream::VolcengineArk,
+                "deepseek-v4-flash-ga-260731",
+            ),
+            (
+                "deepseek-v4-pro",
+                Upstream::VolcengineArk,
+                "deepseek-v4-pro-ga-260813",
+            ),
+            (
+                "deepseek-v4-pro-0813",
+                Upstream::VolcengineArk,
+                "deepseek-v4-pro-ga-260813",
+            ),
+            (
+                "deepseek-v4.1-flash",
+                Upstream::VolcengineArk,
+                "deepseek-v4-1-flash-261017",
+            ),
+            (
+                "deepseek-v4-flash-vision-exp",
+                Upstream::Tokenhub,
+                "deepseek/deepseek-v4-flash-vision-exp",
+            ),
+        ];
         let profiles = ModelProfileRegistry::default();
-        for public_model in ["deepseek-v4-pro", "deepseek-v4-pro-0813"] {
-            let request = crate::api::request_from_value(
-                &json!({
-                    "model": public_model,
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "reasoning_effort": "medium"
-                }),
-                UnifiedSourceProtocol::ChatCompletions,
-            )
-            .expect("parse Chat request");
-            let binding = ModelBinding {
-                public_model: public_model.to_owned(),
-                model: public_model.to_owned(),
-                provider: "volcengine.cn".into(),
-                upstream: Upstream::VolcengineArk,
-                upstream_model: "deepseek-v4-pro-ga-260813".into(),
-                dialect: Some(Dialect::OpenAiChatCompletions),
-                label: "volcengine.cn.deepseek-v4-pro-0813".into(),
-            };
-            let converted = profiles
-                .resolve(public_model)
+        for (model, upstream, deployment) in cases {
+            let mut binding = chat_binding(model, upstream);
+            binding.upstream_model = deployment.to_owned();
+            let request = gpt_request(model, Dialect::OpenAiChatCompletions, Some("medium"));
+            let profile = profiles.resolve(model);
+            let error = profile
                 .to_openai_chat_request(&request, &binding)
-                .expect("convert profile request")
-                .expect("built-in model profile handles this public name");
+                .expect_err("the exact deployment rejects unsupported standard effort");
+            assert!(
+                matches!(&error, ModelProfileError::UnsupportedCapability { param: Some(param), .. }
+                if param == "reasoning_effort"),
+                "{model}: {error:?}"
+            );
+
+            let mut rebound = binding.clone();
+            rebound.upstream_model = "different-deployment".to_owned();
+            let mut foreign = binding;
+            foreign.upstream = match upstream {
+                Upstream::Tokenhub => Upstream::VolcengineArk,
+                _ => Upstream::Tokenhub,
+            };
+            for binding in [rebound, foreign] {
+                let body = profile
+                    .to_openai_chat_request(&request, &binding)
+                    .expect("foreign binding must use default conversion")
+                    .expect("default conversion handles Chat");
+                assert_eq!(
+                    body.reasoning_effort
+                        .as_ref()
+                        .and_then(|effort| effort.as_str()),
+                    Some("medium"),
+                    "{model}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_gpt_responses_profiles_validate_existing_effort_sets() {
+        let dialect = Dialect::OpenAiResponses;
+        let models = [
+            ("gpt-5.1-codex", true, false, false),
+            ("gpt-5.1-codex-max", true, true, false),
+            ("gpt-5.2-codex", false, true, false),
+            ("gpt-5.3-codex", false, true, false),
+            ("gpt-5.6-sol", true, true, true),
+            ("gpt-5.6-luna", true, true, true),
+            ("gpt-5.6-terra", true, true, true),
+            ("gpt-6-astra", false, true, true),
+            ("gpt-6-sol", true, true, true),
+            ("gpt-6-luna", true, true, true),
+            ("gpt-6.1-sol", false, true, true),
+            ("gpt-6.1-terra", true, true, true),
+            ("gpt-6.2-astra", false, true, true),
+            ("gpt-6.2-sol", false, true, true),
+        ];
+        let profiles = ModelProfileRegistry::default();
+        for (model, supports_none, supports_xhigh, supports_max) in models {
+            let binding = gpt_binding(model, dialect);
+            let profile = profiles.resolve(model);
+            for (input, supported) in [
+                (None, true),
+                (Some("none"), supports_none),
+                (Some("minimal"), false),
+                (Some("low"), true),
+                (Some("medium"), true),
+                (Some("high"), true),
+                (Some("xhigh"), supports_xhigh),
+                (Some("max"), supports_max),
+                (Some("vendor-effort"), true),
+            ] {
+                let request = gpt_request(model, dialect, input);
+                let converted = profile.to_openai_responses_request(&request, &binding);
+                if supported {
+                    let body = converted
+                        .expect("supported effort converts")
+                        .expect("binding is encoded");
+                    assert_eq!(
+                        body.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
+                        input,
+                        "{model} must preserve {input:?}"
+                    );
+                    if input.is_none() {
+                        assert!(
+                            body.reasoning.is_none(),
+                            "{model} must not inject reasoning"
+                        );
+                    }
+                } else {
+                    assert!(
+                        matches!(&converted, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "reasoning.effort"),
+                        "{model} must reject {input:?}: {converted:?}"
+                    );
+                }
+            }
+
+            let request = gpt_request(model, dialect, Some("minimal"));
+            let mut foreign = binding.clone();
+            foreign.upstream = Upstream::OpenaiCompatible;
             assert_eq!(
-                converted
-                    .reasoning_effort
-                    .as_ref()
-                    .and_then(|effort| effort.as_str()),
-                Some("high")
+                converted_gpt_effort(&profiles, &request, &foreign, dialect).as_deref(),
+                Some("minimal"),
+                "foreign upstream must use default conversion for {model}"
+            );
+            foreign = binding;
+            foreign.dialect = Some(Dialect::OpenAiChatCompletions);
+            assert_eq!(
+                converted_gpt_effort(&profiles, &request, &foreign, dialect).as_deref(),
+                Some("minimal"),
+                "foreign dialect must use default conversion for {model}"
             );
         }
     }
 
     #[test]
-    fn builtin_gpt_responses_profiles_map_effort_and_fall_back_by_binding() {
+    fn azure_gpt_responses_profiles_translate_only_supported_thinking_controls() {
         let profiles = ModelProfileRegistry::default();
-        let models = [
-            ("gpt-5.6-sol", true),
-            ("gpt-5.6-luna", true),
-            ("gpt-5.6-terra", true),
-            ("gpt-6-astra", false),
-            ("gpt-6-sol", true),
-            ("gpt-6-luna", true),
-            ("gpt-6.1-sol", false),
-            ("gpt-6.1-terra", true),
-            ("gpt-6.2-astra", false),
-            ("gpt-6.2-sol", false),
-        ];
+        let dialect = Dialect::OpenAiResponses;
+        for (model, supports_none) in [("gpt-5.6-luna", true), ("gpt-6-astra", false)] {
+            let binding = gpt_binding(model, dialect);
+            let profile = profiles.resolve(model);
 
-        for (public_model, supports_none) in models {
-            let binding = ModelBinding {
-                public_model: public_model.to_owned(),
-                model: public_model.to_owned(),
-                provider: "azure.usa".to_owned(),
-                upstream: Upstream::AzureOpenai,
-                upstream_model: public_model.to_owned(),
-                dialect: Some(Dialect::OpenAiResponses),
-                label: format!("azure.usa.{public_model}"),
-            };
+            let mut adaptive = gpt_request(model, dialect, Some("high"));
+            adaptive.options.thinking = Some(json!({"type":"adaptive"}));
+            let body = profile
+                .to_openai_responses_request(&adaptive, &binding)
+                .expect("convert adaptive with effort")
+                .expect("matched Azure Responses binding");
+            assert!(!body.extra.contains_key("thinking"));
+            assert_eq!(
+                body.reasoning.and_then(|r| r.effort).as_deref(),
+                Some("high")
+            );
 
-            for (input_effort, expected_effort) in [
-                ("minimal", "low"),
-                ("none", if supports_none { "none" } else { "low" }),
-                ("low", "low"),
-                ("medium", "medium"),
-                ("high", "high"),
-                ("xhigh", "xhigh"),
-                ("max", "max"),
-            ] {
-                let request = crate::api::request_from_value(
-                    &json!({
-                        "model": public_model,
-                        "input": "hello",
-                        "reasoning": {"effort": input_effort}
-                    }),
-                    UnifiedSourceProtocol::Responses,
-                )
-                .expect("parse Responses request");
-                let converted = profiles
-                    .resolve(public_model)
-                    .to_openai_responses_request(&request, &binding)
-                    .expect("convert GPT Responses request")
-                    .expect("registered profile converts Responses");
+            let mut disabled = gpt_request(model, dialect, None);
+            disabled.options.thinking = Some(json!({"type":"disabled"}));
+            let converted = profile.to_openai_responses_request(&disabled, &binding);
+            if supports_none {
+                let body = converted
+                    .expect("convert disabled thinking")
+                    .expect("matched binding");
+                assert!(!body.extra.contains_key("thinking"));
                 assert_eq!(
-                    converted
-                        .reasoning
-                        .as_ref()
-                        .and_then(|reasoning| reasoning.effort.as_deref()),
-                    Some(expected_effort),
-                    "unexpected effort for {public_model} from {input_effort}"
+                    body.reasoning.and_then(|r| r.effort).as_deref(),
+                    Some("none")
+                );
+            } else {
+                assert!(
+                    matches!(converted, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "reasoning.effort")
                 );
             }
+        }
+    }
 
-            let no_effort_request = crate::api::request_from_value(
-                &json!({"model": public_model, "input": "hello"}),
-                UnifiedSourceProtocol::Responses,
-            )
-            .expect("parse Responses request without an effort");
+    #[test]
+    fn unregistered_and_foreign_responses_bindings_preserve_thinking_in_default_conversion() {
+        let profiles = ModelProfileRegistry::default();
+        let dialect = Dialect::OpenAiResponses;
+        let unregistered = gpt_binding("unregistered-model", dialect);
+        let mut foreign = gpt_binding("gpt-5.6-luna", dialect);
+        foreign.upstream = Upstream::OpenaiCompatible;
+        for binding in [unregistered, foreign] {
+            let mut request = gpt_request(&binding.public_model, dialect, Some("high"));
+            let thinking = json!({"type":"adaptive","budget_tokens":2048});
+            request.options.thinking = Some(thinking.clone());
             let converted = profiles
-                .resolve(public_model)
-                .to_openai_responses_request(&no_effort_request, &binding)
-                .expect("convert Responses request without an effort")
-                .expect("registered profile converts Responses");
-            assert!(converted.reasoning.is_none());
-
-            let mut mismatched_upstream = binding.clone();
-            mismatched_upstream.upstream = Upstream::OpenaiCompatible;
-            let effort_request = crate::api::request_from_value(
-                &json!({
-                    "model": public_model,
-                    "input": "hello",
-                    "reasoning": {"effort": "minimal"}
-                }),
-                UnifiedSourceProtocol::Responses,
-            )
-            .expect("parse Responses request");
-            let fallback = profiles
-                .resolve(public_model)
-                .to_openai_responses_request(&effort_request, &mismatched_upstream)
-                .expect("fallback for a different upstream")
-                .expect("default Responses converter handles other upstreams");
-            assert_eq!(
-                fallback
-                    .reasoning
-                    .as_ref()
-                    .and_then(|reasoning| reasoning.effort.as_deref()),
-                Some("minimal")
-            );
-
-            let mut mismatched_dialect = binding.clone();
-            mismatched_dialect.dialect = Some(Dialect::OpenAiChatCompletions);
-            let fallback = profiles
-                .resolve(public_model)
-                .to_openai_responses_request(&effort_request, &mismatched_dialect)
-                .expect("fallback for a different dialect")
-                .expect("default Responses converter handles other dialects");
-            assert_eq!(
-                fallback
-                    .reasoning
-                    .as_ref()
-                    .and_then(|reasoning| reasoning.effort.as_deref()),
-                Some("minimal")
-            );
+                .resolve(&binding.public_model)
+                .to_openai_responses_request(&request, &binding)
+                .expect("default converter must not apply Azure GPT rules")
+                .expect("default converter encodes request");
+            assert_eq!(converted.extra.get("thinking"), Some(&thinking));
         }
     }
 
@@ -925,36 +974,27 @@ mod tests {
     }
 
     #[test]
-    fn builtin_gpt_chat_and_codex_profiles_map_effort_and_respect_bindings() {
+    fn builtin_gpt_chat_profiles_validate_effort_and_respect_bindings() {
         let profiles = ModelProfileRegistry::default();
-        let models = [
-            ("gpt-5.5", Dialect::OpenAiChatCompletions, true, true),
-            ("gpt-5.4", Dialect::OpenAiChatCompletions, true, true),
-            ("gpt-5.4-mini", Dialect::OpenAiChatCompletions, true, true),
-            ("gpt-5.4-nano", Dialect::OpenAiChatCompletions, true, true),
-            ("gpt-5.3-codex", Dialect::OpenAiResponses, false, true),
-            ("gpt-5.2-codex", Dialect::OpenAiResponses, false, true),
-            ("gpt-5.1-codex", Dialect::OpenAiResponses, true, false),
-            ("gpt-5.1-codex-max", Dialect::OpenAiResponses, true, true),
-        ];
-
-        for (public_model, dialect, supports_none, supports_xhigh) in models {
+        let dialect = Dialect::OpenAiChatCompletions;
+        for public_model in ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano"] {
             let binding = gpt_binding(public_model, dialect);
-            let max_effort = if supports_xhigh { "xhigh" } else { "high" };
-            for (input, expected) in [
-                ("minimal", "low"),
-                ("none", if supports_none { "none" } else { "low" }),
-                ("low", "low"),
-                ("medium", "medium"),
-                ("high", "high"),
-                ("xhigh", if supports_xhigh { "xhigh" } else { "high" }),
-                ("max", max_effort),
-            ] {
+            for input in ["none", "low", "medium", "high", "xhigh", "vendor-effort"] {
                 let request = gpt_request(public_model, dialect, Some(input));
                 assert_eq!(
                     converted_gpt_effort(&profiles, &request, &binding, dialect).as_deref(),
-                    Some(expected),
+                    Some(input),
                     "unexpected effort for {public_model} from {input}"
+                );
+            }
+            for input in ["minimal", "max"] {
+                let request = gpt_request(public_model, dialect, Some(input));
+                let result = profiles
+                    .resolve(public_model)
+                    .to_openai_chat_request(&request, &binding);
+                assert!(
+                    matches!(&result, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "reasoning_effort"),
+                    "{public_model} should reject {input}: {result:?}"
                 );
             }
 
@@ -1079,11 +1119,6 @@ mod tests {
         assert!(dialect_request.generation_config.is_some());
     }
 
-    enum Expected {
-        Effort(&'static str),
-        Rejected,
-    }
-
     fn chat_binding(public_model: &str, upstream: Upstream) -> ModelBinding {
         ModelBinding {
             public_model: public_model.to_owned(),
@@ -1098,10 +1133,6 @@ mod tests {
 
     #[test]
     fn builtin_chat_profiles_are_registered_and_scope_their_bindings() {
-        use super::deepseek_v4_1_flash::DeepseekV41FlashProfile;
-        use super::deepseek_v4_flash::DeepseekV4FlashProfile;
-        use super::deepseek_v4_flash_vision_exp::DeepseekV4FlashVisionExpProfile;
-        use super::deepseek_v4_pro::DeepseekV4ProProfile;
         use super::glm_5_2::Glm52Profile;
         use super::kimi_k2_6::KimiK26Profile;
         use super::kimi_k2_8_preview::KimiK28PreviewProfile;
@@ -1110,61 +1141,13 @@ mod tests {
         use super::minimax_m3::MinimaxM3Profile;
 
         let profiles = ModelProfileRegistry::default();
-        let cases: Vec<(
-            &str,
-            Arc<dyn ModelProfile>,
-            Upstream,
-            Upstream,
-            Value,
-            Expected,
-        )> = vec![
+        let cases: Vec<(&str, Arc<dyn ModelProfile>, Upstream, Upstream, Value)> = vec![
             (
                 "glm-5.2",
                 Arc::new(Glm52Profile),
                 Upstream::Tokenhub,
                 Upstream::VolcengineArk,
                 json!({"reasoning_effort": "medium"}),
-                Expected::Effort("high"),
-            ),
-            (
-                "deepseek-v4-flash",
-                Arc::new(DeepseekV4FlashProfile),
-                Upstream::VolcengineArk,
-                Upstream::Tokenhub,
-                json!({"reasoning_effort": "medium"}),
-                Expected::Effort("high"),
-            ),
-            (
-                "deepseek-v4-pro",
-                Arc::new(DeepseekV4ProProfile),
-                Upstream::VolcengineArk,
-                Upstream::Tokenhub,
-                json!({"reasoning_effort": "medium"}),
-                Expected::Effort("high"),
-            ),
-            (
-                "deepseek-v4-pro-0813",
-                Arc::new(DeepseekV4ProProfile),
-                Upstream::VolcengineArk,
-                Upstream::Tokenhub,
-                json!({"reasoning_effort": "medium"}),
-                Expected::Effort("high"),
-            ),
-            (
-                "deepseek-v4.1-flash",
-                Arc::new(DeepseekV41FlashProfile),
-                Upstream::VolcengineArk,
-                Upstream::Tokenhub,
-                json!({"reasoning_effort": "xhigh"}),
-                Expected::Effort("max"),
-            ),
-            (
-                "deepseek-v4-flash-vision-exp",
-                Arc::new(DeepseekV4FlashVisionExpProfile),
-                Upstream::Tokenhub,
-                Upstream::VolcengineArk,
-                json!({"reasoning_effort": "minimal"}),
-                Expected::Effort("low"),
             ),
             (
                 "kimi-k2.6",
@@ -1172,7 +1155,6 @@ mod tests {
                 Upstream::Tokenhub,
                 Upstream::VolcengineArk,
                 json!({"reasoning_effort": "high"}),
-                Expected::Rejected,
             ),
             (
                 "kimi-k2.8-preview",
@@ -1180,7 +1162,6 @@ mod tests {
                 Upstream::Tokenhub,
                 Upstream::VolcengineArk,
                 json!({"thinking": {"type": "enabled"}}),
-                Expected::Rejected,
             ),
             (
                 "kimi-k3",
@@ -1188,7 +1169,6 @@ mod tests {
                 Upstream::Tokenhub,
                 Upstream::VolcengineArk,
                 json!({"thinking": {"type": "enabled"}}),
-                Expected::Rejected,
             ),
             (
                 "minimax-m2.7",
@@ -1196,7 +1176,6 @@ mod tests {
                 Upstream::Tokenhub,
                 Upstream::VolcengineArk,
                 json!({"thinking": {"type": "disabled"}}),
-                Expected::Rejected,
             ),
             (
                 "minimax-m3",
@@ -1204,11 +1183,10 @@ mod tests {
                 Upstream::Tokenhub,
                 Upstream::VolcengineArk,
                 json!({"thinking": {"type": "enabled"}}),
-                Expected::Rejected,
             ),
         ];
 
-        for (model, profile, handled, foreign, probe, expected) in cases {
+        for (model, profile, handled, foreign, probe) in cases {
             let mut value = json!({
                 "model": model,
                 "messages": [{"role": "user", "content": "hello"}]
@@ -1230,48 +1208,27 @@ mod tests {
                 .resolve(model)
                 .to_openai_chat_request(&request, &handled_binding);
 
-            match expected {
-                Expected::Effort(expected_effort) => {
-                    let direct = direct
-                        .expect("direct profile conversion")
-                        .expect("profile handles its binding");
-                    let resolved = resolved
-                        .expect("registered profile conversion")
-                        .expect("registered profile handles its binding");
-                    assert_eq!(
-                        direct
-                            .reasoning_effort
-                            .as_ref()
-                            .and_then(|effort| effort.as_str()),
-                        Some(expected_effort),
-                        "{model} should normalize the probe effort"
-                    );
-                    assert_eq!(
-                        serde_json::to_value(&direct).expect("serialize direct request"),
-                        serde_json::to_value(&resolved).expect("serialize resolved request"),
-                        "{model} registry entry does not use the expected profile"
-                    );
-                }
-                Expected::Rejected => {
-                    assert!(
-                        direct.is_err(),
-                        "{model} profile must reject the probe request"
-                    );
-                    assert!(
-                        resolved.is_err(),
-                        "{model} registry entry must reject the probe request"
-                    );
-                }
-            }
+            assert!(
+                direct.is_err(),
+                "{model} profile must reject the probe request"
+            );
+            assert!(
+                resolved.is_err(),
+                "{model} registry entry must reject the probe request"
+            );
 
             let foreign_binding = chat_binding(model, foreign);
-            assert!(
-                profile
-                    .to_openai_chat_request(&request, &foreign_binding)
-                    .expect("foreign binding conversion")
-                    .is_none(),
-                "{model} profile must not claim a foreign upstream"
-            );
+            let mut rebound = handled_binding;
+            rebound.upstream_model = "different-deployment".to_owned();
+            for binding in [foreign_binding, rebound] {
+                assert!(
+                    profile
+                        .to_openai_chat_request(&request, &binding)
+                        .expect("foreign binding conversion")
+                        .is_none(),
+                    "{model} profile must not claim unmatched binding {binding:?}"
+                );
+            }
         }
     }
 
@@ -1295,7 +1252,7 @@ mod tests {
                 &json!({
                     "model": public_model,
                     "messages": [{"role": "user", "content": "hello"}],
-                    "reasoning_effort": "minimal"
+                    "reasoning_effort": "low"
                 }),
                 UnifiedSourceProtocol::ChatCompletions,
             )
@@ -1336,7 +1293,7 @@ mod tests {
             &json!({
                 "model": "gemini-4-argon",
                 "messages": [{"role": "user", "content": "hello"}],
-                "reasoning_effort": "max"
+                "reasoning_effort": "high"
             }),
             UnifiedSourceProtocol::ChatCompletions,
         )
@@ -1369,8 +1326,7 @@ mod tests {
         assert_eq!(config.thinking_level, Some(VertexThinkingLevel::High));
 
         for (public_model, effort, expected) in [
-            ("gemini-4-carbon", "xhigh", VertexThinkingLevel::High),
-            ("gemini-4-carbon", "minimal", VertexThinkingLevel::Low),
+            ("gemini-4-carbon", "low", VertexThinkingLevel::Low),
             ("gemini-4-neon", "xhigh", VertexThinkingLevel::Xhigh),
             ("gemini-4-hydrogen", "xhigh", VertexThinkingLevel::Xhigh),
         ] {
@@ -1417,12 +1373,17 @@ mod tests {
     }
 
     fn claude_binding(public_model: &str) -> ModelBinding {
+        let deployment = match public_model {
+            "claude-opus-4-6" => "claude-opus-4-6-v1",
+            "claude-haiku-4-5" => "claude-haiku-4-5-20251001-v1:0",
+            other => other,
+        };
         ModelBinding {
             public_model: public_model.to_owned(),
             model: public_model.to_owned(),
             provider: "aws.usa".to_owned(),
             upstream: Upstream::AwsBedrock,
-            upstream_model: format!("global.anthropic.{public_model}"),
+            upstream_model: format!("global.anthropic.{deployment}"),
             dialect: Some(Dialect::BedrockConverse),
             label: format!("aws.usa.global.anthropic.{public_model}"),
         }
@@ -1439,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_47_plus_profiles_drop_sampling_and_map_enabled_to_adaptive() {
+    fn claude_adaptive_only_routes_reject_extended_thinking_without_rewriting() {
         let profiles = ModelProfileRegistry::default();
         for model in [
             "claude-fable-5",
@@ -1454,65 +1415,81 @@ mod tests {
             "claude-opus-4-8",
         ] {
             let mut request = UnifiedRequest::default();
-            request.options.temperature = Some(0.7);
-            request.options.top_p = Some(0.9);
-            request.options.max_output_tokens = Some(8192);
             request.options.thinking = Some(json!({"type":"enabled","budget_tokens":4096}));
-            request.options.reasoning_effort = Some("high".into());
-            adapt_claude(&profiles, model, &mut request).expect(model);
-            assert_eq!(request.options.temperature, None, "{model}");
-            assert_eq!(request.options.top_p, None, "{model}");
-            assert_eq!(
-                request.options.thinking,
-                Some(json!({"type":"adaptive"})),
+            let result = adapt_claude(&profiles, model, &mut request);
+            assert!(
+                matches!(result, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "thinking.type"),
                 "{model}"
             );
             assert_eq!(
-                request
-                    .options
-                    .reasoning_effort
-                    .as_ref()
-                    .and_then(|effort| effort.as_str()),
-                Some("high"),
+                request.options.thinking,
+                Some(json!({"type":"enabled","budget_tokens":4096})),
                 "{model}"
             );
         }
     }
 
     #[test]
-    fn claude_46_profiles_keep_extended_thinking_and_force_temperature_one() {
+    fn claude_46_profiles_keep_extended_budget_and_do_not_replace_effort() {
         let profiles = ModelProfileRegistry::default();
         for model in ["claude-opus-4-6", "claude-sonnet-4-6"] {
             let mut request = UnifiedRequest::default();
-            request.options.temperature = Some(0.7);
-            request.options.top_p = Some(0.9);
+            let thinking = json!({"type":"enabled","budget_tokens":4096,"display":"summarized"});
             request.options.max_output_tokens = Some(8192);
-            request.options.thinking = Some(json!({
-                "type":"enabled",
-                "budget_tokens":4096,
-                "display":"summarized"
-            }));
+            request.options.thinking = Some(thinking.clone());
             request.options.reasoning_effort = Some("xhigh".into());
-            adapt_claude(&profiles, model, &mut request).expect(model);
-            assert_eq!(request.options.temperature, Some(1.0), "{model}");
-            assert_eq!(request.options.top_p, None, "{model}");
-            assert_eq!(
-                request.options.thinking,
-                Some(json!({
-                    "type":"enabled",
-                    "budget_tokens":4096,
-                    "display":"summarized"
-                })),
+            let result = adapt_claude(&profiles, model, &mut request);
+            assert!(
+                matches!(result, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "reasoning_effort"),
                 "{model}"
             );
+            request.options.reasoning_effort = Some("max".into());
+            adapt_claude(&profiles, model, &mut request).expect(model);
+            assert_eq!(request.options.thinking, Some(thinking), "{model}");
+            assert!(request.options.temperature.is_none(), "{model}");
+        }
+    }
+
+    #[test]
+    fn claude_rules_decline_a_rebound_deployment() {
+        let profiles = ModelProfileRegistry::default();
+        let mut binding = claude_binding("claude-fable-5-2");
+        binding.upstream_model = "global.anthropic.claude-opus-4-6-v1".to_owned();
+        let mut request = UnifiedRequest::default();
+        request.options.thinking = Some(json!({"type":"disabled"}));
+        profiles
+            .resolve(&binding.public_model)
+            .adapt_bedrock_request(&mut request, &binding)
+            .expect("unmatched deployment keeps default behavior");
+        assert_eq!(request.options.thinking, Some(json!({"type":"disabled"})));
+    }
+
+    #[test]
+    fn claude_sampling_checks_distinguish_fable_and_opus_routes() {
+        let profiles = ModelProfileRegistry::default();
+        for (model, temperature, top_p, top_k, expected) in [
+            ("claude-fable-5", None, Some(1.0), None, "top_p"),
+            ("claude-fable-5-1", None, Some(0.995), None, "top_p"),
+            ("claude-fable-5-2", Some(1.0), Some(0.99), None, "top_p"),
+            ("claude-fable-5-2", None, None, Some(40), "top_k"),
+            ("claude-opus-4-7", Some(1.0), None, None, "temperature"),
+        ] {
+            let mut request = UnifiedRequest::default();
+            request.options.temperature = temperature;
+            request.options.top_p = top_p;
+            request.options.top_k = top_k;
+            let result = adapt_claude(&profiles, model, &mut request);
+            assert!(
+                matches!(result, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. } | ModelProfileError::InvalidRequest { param: Some(param), .. }) if param == expected),
+                "{model} {expected}"
+            );
             assert_eq!(
-                request
-                    .options
-                    .reasoning_effort
-                    .as_ref()
-                    .and_then(|effort| effort.as_str()),
-                Some("max"),
-                "{model}"
+                (
+                    request.options.temperature,
+                    request.options.top_p,
+                    request.options.top_k
+                ),
+                (temperature, top_p, top_k)
             );
         }
     }
@@ -1571,9 +1548,12 @@ mod tests {
         enabled.options.top_p = Some(0.9);
         enabled.options.max_output_tokens = Some(8192);
         enabled.options.thinking = Some(json!({"type":"enabled","budget_tokens":4096}));
-        adapt_claude(&profiles, "claude-haiku-4-5", &mut enabled).expect("enabled thinking");
-        assert_eq!(enabled.options.temperature, Some(1.0));
-        assert_eq!(enabled.options.top_p, None);
+        let result = adapt_claude(&profiles, "claude-haiku-4-5", &mut enabled);
+        assert!(
+            matches!(result, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "temperature")
+        );
+        assert_eq!(enabled.options.temperature, Some(0.7));
+        assert_eq!(enabled.options.top_p, Some(0.9));
     }
 
     #[test]
@@ -1595,11 +1575,19 @@ mod tests {
 
         let mut between_tools = UnifiedRequest::default();
         between_tools.options.thinking = Some(json!({"type":"disabled"}));
+        assert!(adapt_claude(&profiles, "claude-sonnet-5-5", &mut between_tools).is_err());
+        between_tools.options.thinking = Some(json!({"type":"between_tools"}));
+        between_tools.options.reasoning_effort = Some("high".into());
         adapt_claude(&profiles, "claude-sonnet-5-5", &mut between_tools)
-            .expect("Sonnet 5.5 maps disabled to between_tools");
+            .expect("explicit between_tools is supported");
         assert_eq!(
             between_tools.options.thinking,
             Some(json!({"type":"between_tools"}))
+        );
+        between_tools.options.thinking = Some(json!({"type":"between_tools","display":"omitted"}));
+        let result = adapt_claude(&profiles, "claude-sonnet-5-5", &mut between_tools);
+        assert!(
+            matches!(result, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "thinking.display")
         );
 
         for model in ["claude-opus-5", "claude-haiku-5-5"] {

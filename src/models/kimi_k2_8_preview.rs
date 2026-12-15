@@ -2,8 +2,8 @@
 //!
 //! Source: <https://cloud.tencent.com/document/product/1823/132232>
 //!
-//! Binding: TokenHub / Chat Completions.
-//! Reasoning effort: forwarded unchanged.
+//! Binding: TokenHub / Chat Completions deployment `kimi-k2.8-preview`.
+//! Reasoning effort: low, high, max; other standard levels are rejected.
 //! Thinking: the `thinking` parameter is rejected.
 //! Sampling: `max_tokens` is encoded through the model-specific extension field.
 
@@ -13,9 +13,8 @@ use crate::provider::UnifiedRequest;
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
-use super::profile_support::{
-    is_chat_binding, set_max_tokens_field, to_chat_request, unsupported_capability,
-};
+use super::kimi_k3::validate_reasoning;
+use super::profile_support::{is_chat_binding, set_max_tokens_field, to_chat_request};
 
 /// Kimi K2.8 Preview profile for its exact public model name.
 pub struct KimiK28PreviewProfile;
@@ -26,15 +25,14 @@ impl ModelProfile for KimiK28PreviewProfile {
         request: &UnifiedRequest,
         binding: &ModelBinding,
     ) -> Result<Option<ChatCompletionRequest>, ModelProfileError> {
-        if !is_chat_binding(binding, Upstream::Tokenhub) {
+        if !is_chat_binding(binding, Upstream::Tokenhub)
+            || !binding
+                .upstream_model
+                .eq_ignore_ascii_case("kimi-k2.8-preview")
+        {
             return Ok(None);
         }
-        if request.options.thinking.is_some() {
-            return Err(unsupported_capability(
-                "Kimi K2.8 Preview uses reasoning_effort; it does not accept the thinking parameter",
-                "thinking",
-            ));
-        }
+        validate_reasoning(request, &binding.public_model)?;
 
         let mut chat_request = to_chat_request(request)?;
         set_max_tokens_field(&mut chat_request);

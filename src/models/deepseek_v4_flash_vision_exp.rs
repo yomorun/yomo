@@ -2,30 +2,20 @@
 //!
 //! Source: <https://cloud.tencent.com/document/product/1823/132248>
 //!
-//! Binding: TokenHub / Chat Completions.
-//! Reasoning effort: none, low, high, max.
-//! Thinking: enabled or disabled; `none` is encoded as `thinking.type=disabled`.
+//! Binding: TokenHub / Chat Completions deployment `deepseek/deepseek-v4-flash-vision-exp`.
+//! Reasoning effort: none, low, high, max; other standard levels are rejected.
+//! Thinking: `none` is encoded as `thinking.type=disabled`; conflicting
+//! explicit controls are rejected.
 
 use crate::models::{ModelProfile, ModelProfileError};
 use crate::openai_types::ChatCompletionRequest;
-use crate::provider::{ReasoningEffort, ReasoningEffortLevel, UnifiedRequest};
+use crate::provider::{ReasoningEffort, UnifiedRequest};
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
 use serde_json::json;
 
-use super::profile_support::{
-    is_chat_binding, preserve_raw_thinking, supported_effort, to_chat_request_with_effort,
-    validate_thinking_modes,
-};
-
-/// DeepSeek V4 documents `none`, `low`, `high`, and `max` reasoning effort.
-const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[
-    ReasoningEffortLevel::None,
-    ReasoningEffortLevel::Low,
-    ReasoningEffortLevel::High,
-    ReasoningEffortLevel::Max,
-];
+use super::profile_support::{is_chat_binding, to_deepseek_v4_chat_request};
 
 /// DeepSeek V4 Flash Vision profile for its exact public model name.
 pub struct DeepseekV4FlashVisionExpProfile;
@@ -36,19 +26,20 @@ impl ModelProfile for DeepseekV4FlashVisionExpProfile {
         request: &UnifiedRequest,
         binding: &ModelBinding,
     ) -> Result<Option<ChatCompletionRequest>, ModelProfileError> {
-        if !is_chat_binding(binding, Upstream::Tokenhub) {
+        if !is_chat_binding(binding, Upstream::Tokenhub)
+            || !binding
+                .upstream_model
+                .eq_ignore_ascii_case("deepseek/deepseek-v4-flash-vision-exp")
+        {
             return Ok(None);
         }
 
-        let effort = supported_effort(request, SUPPORTED_EFFORTS);
-        validate_thinking_modes(
-            request.options.thinking.as_ref(),
-            &["enabled", "disabled"],
-            "DeepSeek V4 Flash Vision",
-        )?;
-        let mut chat_request = to_chat_request_with_effort(request, effort.clone())?;
-        preserve_raw_thinking(request, &mut chat_request);
-        if effort.as_ref().is_some_and(ReasoningEffort::is_none) {
+        let mut chat_request = to_deepseek_v4_chat_request(request, &binding.public_model)?;
+        if chat_request
+            .reasoning_effort
+            .as_ref()
+            .is_some_and(ReasoningEffort::is_none)
+        {
             chat_request.reasoning_effort = None;
             if request.options.thinking.is_none() {
                 chat_request.thinking = None;
@@ -74,7 +65,7 @@ mod tests {
     use super::DeepseekV4FlashVisionExpProfile;
 
     #[test]
-    fn maps_effort_and_represents_none_with_thinking_disabled() {
+    fn retains_supported_effort_and_represents_none_with_thinking_disabled() {
         let binding = ModelBinding {
             public_model: "deepseek-v4-flash-vision-exp".to_owned(),
             model: "deepseek-v4-flash-vision-exp".to_owned(),
@@ -85,14 +76,7 @@ mod tests {
             label: "qcloud.cn.deepseek-v4-flash-vision-exp".to_owned(),
         };
 
-        for (input, expected) in [
-            ("minimal", "low"),
-            ("low", "low"),
-            ("medium", "high"),
-            ("high", "high"),
-            ("xhigh", "max"),
-            ("max", "max"),
-        ] {
+        for input in ["low", "high", "max"] {
             let request = api::request_from_value(
                 &json!({
                     "model":"deepseek-v4-flash-vision-exp",
@@ -111,7 +95,7 @@ mod tests {
                     .reasoning_effort
                     .as_ref()
                     .and_then(|effort| effort.as_str()),
-                Some(expected),
+                Some(input),
                 "unexpected effort for {input}"
             );
         }

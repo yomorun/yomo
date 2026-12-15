@@ -4,21 +4,20 @@
 //! - <https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3>
 //! - <https://ark.volcengine.com/region:cn-beijing/docs/chat-api>
 //!
-//! Binding: Volcengine Ark / Chat Completions.
-//! Reasoning effort: low, high, max.
+//! Binding: Volcengine Ark / Chat Completions deployment `glm-5-3-260814`.
+//! Reasoning effort: low, high, max; other standard levels are rejected.
 //! Thinking: always on; only `enabled` is accepted.
-//! Sampling: top-k is removed before forwarding; text-only input and output.
+//! Sampling: explicit top-k is rejected. Input and output are text-only.
 
-use crate::dialects::Dialect;
 use crate::models::{ModelProfile, ModelProfileError};
 use crate::openai_types::ChatCompletionRequest;
 use crate::provider::{ReasoningEffortLevel, UnifiedRequest};
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
-use serde_json::Value;
 
 use super::profile_support::{
-    has_non_text_content, to_chat_request_with_supported_effort, unsupported_capability,
+    has_non_text_content, is_chat_binding, preserve_raw_thinking, reject_top_k, to_chat_request,
+    unsupported_capability, validate_named_effort, validate_thinking_modes,
 };
 
 /// GLM-5.3 documents `low`, `high`, and `max` reasoning effort.
@@ -37,13 +36,22 @@ impl ModelProfile for Glm53Profile {
         request: &UnifiedRequest,
         binding: &ModelBinding,
     ) -> Result<Option<ChatCompletionRequest>, ModelProfileError> {
-        if binding.upstream != Upstream::VolcengineArk
-            || binding.dialect != Some(Dialect::OpenAiChatCompletions)
+        if !is_chat_binding(binding, Upstream::VolcengineArk)
+            || !binding
+                .upstream_model
+                .eq_ignore_ascii_case("glm-5-3-260814")
         {
             return Ok(None);
         }
 
-        validate_thinking(request.options.thinking.as_ref())?;
+        let model = &binding.public_model;
+        validate_named_effort(
+            request.options.reasoning_effort.as_ref(),
+            SUPPORTED_EFFORTS,
+            model,
+        )?;
+        validate_thinking_modes(request.options.thinking.as_ref(), &["enabled"], model)?;
+        reject_top_k(request, model)?;
         if has_non_text_content(request) {
             return Err(unsupported_capability(
                 "GLM-5.3 accepts text-only input",
@@ -67,43 +75,12 @@ impl ModelProfile for Glm53Profile {
             ));
         }
 
-        let mut chat_request = to_chat_request_with_supported_effort(request, SUPPORTED_EFFORTS)?;
-        if let Some(thinking) = &request.options.thinking {
-            chat_request.thinking = None;
-            chat_request
-                .extra
-                .insert("thinking".to_owned(), thinking.clone());
-        }
-        // Chat sources keep `top_k` as a source extension and the conversion
-        // merges it back, so remove it explicitly for this model.
+        let mut chat_request = to_chat_request(request)?;
+        preserve_raw_thinking(request, &mut chat_request);
+        // A null top_k from the source extensions counts as omission.
         chat_request.extra.remove("top_k");
         Ok(Some(chat_request))
     }
-}
-
-fn validate_thinking(thinking: Option<&Value>) -> Result<(), ModelProfileError> {
-    let Some(thinking) = thinking else {
-        return Ok(());
-    };
-    let Some(fields) = thinking.as_object() else {
-        return Err(ModelProfileError::InvalidRequest {
-            message: "thinking must be an object".to_owned(),
-            param: Some("thinking".to_owned()),
-        });
-    };
-    let Some(mode) = fields.get("type").and_then(Value::as_str) else {
-        return Err(ModelProfileError::InvalidRequest {
-            message: "thinking.type is required when thinking is specified".to_owned(),
-            param: Some("thinking.type".to_owned()),
-        });
-    };
-    if mode == "enabled" {
-        return Ok(());
-    }
-    Err(unsupported_capability(
-        "GLM-5.3 always enables thinking and does not support disabling it",
-        "thinking.type",
-    ))
 }
 
 #[cfg(test)]
@@ -181,6 +158,15 @@ mod tests {
                 .is_none()
         );
 
+        let mut other_deployment = binding(Upstream::VolcengineArk);
+        other_deployment.upstream_model = "glm-5-4-261123".to_owned();
+        assert!(
+            Glm53Profile
+                .to_openai_chat_request(&request, &other_deployment)
+                .expect("not this deployment")
+                .is_none()
+        );
+
         let disabled = api::request_from_value(
             &json!({
                 "model":"glm-5.3",
@@ -216,44 +202,51 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_reasoning_effort_to_documented_levels() {
-        for (input, expected) in [
-            ("none", "low"),
-            ("minimal", "low"),
-            ("low", "low"),
-            ("medium", "high"),
-            ("high", "high"),
-            ("xhigh", "max"),
-            ("max", "max"),
-            ("vendor-specific", "vendor-specific"),
+    fn preserves_supported_and_omitted_effort() {
+        for effort in [
+            None,
+            Some("low"),
+            Some("high"),
+            Some("max"),
+            Some("vendor-specific"),
         ] {
-            let request = api::request_from_value(
-                &json!({
-                    "model":"glm-5.3",
-                    "messages":[{"role":"user","content":"hello"}],
-                    "thinking":{"type":"enabled"},
-                    "reasoning_effort":input
-                }),
-                UnifiedSourceProtocol::ChatCompletions,
-            )
-            .expect("parse GLM-5.3 request");
-            let converted = Glm53Profile
-                .to_openai_chat_request(&request, &binding(Upstream::VolcengineArk))
-                .expect("convert GLM-5.3 request")
+            let value = json!({"model":"glm-5.3","messages":[{"role":"user","content":"hello"}],"reasoning_effort":effort});
+            let body = Glm53Profile
+                .to_openai_chat_request(
+                    &api::request_from_value(&value, UnifiedSourceProtocol::ChatCompletions)
+                        .expect("parse request"),
+                    &binding(Upstream::VolcengineArk),
+                )
+                .expect("convert GLM request")
                 .expect("profile handles Chat");
             assert_eq!(
-                converted
-                    .reasoning_effort
+                body.reasoning_effort
                     .as_ref()
-                    .and_then(|effort| effort.as_str()),
-                Some(expected),
-                "unexpected effort for {input}"
+                    .and_then(|value| value.as_str()),
+                effort
             );
         }
     }
 
     #[test]
-    fn does_not_forward_the_removed_top_k_parameter() {
+    fn rejects_unsupported_effort_without_rewriting() {
+        for effort in ["none", "minimal", "medium", "xhigh"] {
+            let value = json!({"model":"glm-5.3","messages":[{"role":"user","content":"hello"}],"reasoning_effort":effort});
+            let error = Glm53Profile
+                .to_openai_chat_request(
+                    &api::request_from_value(&value, UnifiedSourceProtocol::ChatCompletions)
+                        .expect("parse request"),
+                    &binding(Upstream::VolcengineArk),
+                )
+                .expect_err("unsupported reasoning effort");
+            assert!(
+                matches!(error, ModelProfileError::UnsupportedCapability { param: Some(param), .. } if param == "reasoning_effort")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_explicit_top_k_from_client_protocols() {
         for (protocol, value) in [
             (
                 UnifiedSourceProtocol::ChatCompletions,
@@ -277,14 +270,11 @@ mod tests {
         ] {
             let request =
                 api::request_from_value(&value, protocol).expect("parse GLM-5.3 client request");
-            let converted = Glm53Profile
+            let error = Glm53Profile
                 .to_openai_chat_request(&request, &binding(Upstream::VolcengineArk))
-                .expect("convert GLM-5.3 request")
-                .expect("profile handles Chat");
-            assert_eq!(
-                converted.extra.get("top_k"),
-                None,
-                "top_k must not reach GLM-5.3"
+                .expect_err("unsupported top_k must not be silently dropped");
+            assert!(
+                matches!(error, ModelProfileError::UnsupportedCapability { param: Some(param), .. } if param == "top_k")
             );
         }
     }

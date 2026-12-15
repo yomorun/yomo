@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tracing::{Instrument, Span, field, info_span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::models::ModelProfileError;
 use crate::openai_types::{Content, FunctionDefinition, Message, Role, ToolDefinition, Usage};
 use crate::provider::{
     FinishReason, Provider, ProviderError, ToolCall as ProviderToolCall, UnifiedEvent,
@@ -23,8 +24,8 @@ use crate::provider::{
 };
 use crate::provider::{
     UnifiedContentDelta, UnifiedEventKind, UnifiedInputItem, UnifiedInputItemKind,
-    UnifiedMessageBoundary, UnifiedOutputItemKind, UnifiedRequest, UnifiedRole, UnifiedToolOutput,
-    UnifiedUsageUpdate, apply_event,
+    UnifiedMessageBoundary, UnifiedOutputItemKind, UnifiedRequest, UnifiedRole, UnifiedToolChoice,
+    UnifiedToolKind, UnifiedToolOutput, UnifiedUsageUpdate, apply_event,
 };
 use crate::trace::record_usage_attributes;
 use crate::usage_handler::{
@@ -228,11 +229,7 @@ where
             "tool_calls.client.count" = 0i64,
         );
 
-        let tool_maps = build_tool_maps(&request, server_tools.as_ref())?;
-        set_request_tools(&mut request, tool_maps.merged_tools.as_deref())?;
-        if call_count > 0 {
-            request.tool_choice = None;
-        }
+        let tool_maps = prepare_round_tools(&mut request, server_tools.as_ref(), call_count)?;
 
         log_unified(
             "unified.request",
@@ -394,11 +391,7 @@ where
                 "tool_calls.client.count" = 0i64,
             );
 
-            let tool_maps = build_tool_maps(&request, server_tools.as_ref())?;
-            set_request_tools(&mut request, tool_maps.merged_tools.as_deref())?;
-            if loop_state.call_count > 0 {
-                request.tool_choice = None;
-            }
+            let tool_maps = prepare_round_tools(&mut request, server_tools.as_ref(), loop_state.call_count)?;
 
             log_unified("unified.request", &trace_id, loop_state.call_count + 1, provider.model_id(), &request);
 
@@ -705,10 +698,57 @@ where
     })
 }
 
-fn build_tool_maps(
-    request: &UnifiedRequest,
+/// Merge tools before validating the first round's explicit tool choice. Later
+/// rounds must be free to answer after receiving the tool result.
+fn prepare_round_tools(
+    request: &mut UnifiedRequest,
     server_tools: &HashMap<String, String>,
-) -> Result<ToolMaps, ProviderError> {
+    calls_completed: usize,
+) -> Result<ToolMaps, ModelProfileError> {
+    let tools = build_tool_maps(request, server_tools);
+    set_request_tools(request, tools.merged_tools.as_deref());
+    if calls_completed == 0 {
+        validate_explicit_tool_choice(request)?;
+    } else {
+        request.tool_choice = None;
+    }
+    Ok(tools)
+}
+
+fn validate_explicit_tool_choice(request: &UnifiedRequest) -> Result<(), ModelProfileError> {
+    let invalid = |message| ModelProfileError::InvalidRequest {
+        message,
+        param: Some("tool_choice".to_owned()),
+    };
+    let tools = request.tools.as_deref().unwrap_or_default();
+    match request.tool_choice.as_ref() {
+        // Responses can carry native client tools as well as functions. Let the
+        // selected dialect decide whether it can represent those tools.
+        Some(UnifiedToolChoice::Required)
+            if !tools.iter().any(|tool| match &tool.kind {
+                UnifiedToolKind::Function { name, .. } => !name.trim().is_empty(),
+                _ => true,
+            }) =>
+        {
+            Err(invalid(
+                "tool_choice `required` needs at least one available tool".to_owned(),
+            ))
+        }
+        Some(UnifiedToolChoice::Function(name))
+            if !tools.iter().any(|tool| {
+                matches!(&tool.kind, UnifiedToolKind::Function { name: available, .. }
+                if !available.trim().is_empty() && available == name)
+            }) =>
+        {
+            Err(invalid(format!(
+                "tool_choice references function `{name}` which is not available in this Agent request"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn build_tool_maps(request: &UnifiedRequest, server_tools: &HashMap<String, String>) -> ToolMaps {
     let server_tools = server_tools
         .into_iter()
         .filter_map(|(name, schema)| parse_tool_schema(&name, &schema))
@@ -743,14 +783,14 @@ fn build_tool_maps(
         }
     }
 
-    Ok(ToolMaps {
+    ToolMaps {
         merged_tools: if merged.is_empty() {
             None
         } else {
             Some(merged)
         },
         source_map,
-    })
+    }
 }
 
 fn request_function_tools(request: &UnifiedRequest) -> Option<Vec<ToolDefinition>> {
@@ -783,10 +823,7 @@ fn request_function_tools(request: &UnifiedRequest) -> Option<Vec<ToolDefinition
     })
 }
 
-fn set_request_tools(
-    request: &mut UnifiedRequest,
-    tools: Option<&[ToolDefinition]>,
-) -> Result<(), ProviderError> {
+fn set_request_tools(request: &mut UnifiedRequest, tools: Option<&[ToolDefinition]>) {
     let mut merged = tools
         .unwrap_or(&[])
         .iter()
@@ -816,7 +853,6 @@ fn set_request_tools(
         }
     }
     request.tools = (!merged.is_empty()).then_some(merged);
-    Ok(())
 }
 
 fn response_tool_calls(response: &UnifiedResponse) -> Vec<ProviderToolCall> {
@@ -1298,7 +1334,7 @@ mod tests {
 
     use super::response_tool_calls;
     use super::{
-        AgentLoopConfig, AgentLoopResult, compose_assistant_tool_call_content,
+        AgentLoopConfig, AgentLoopResult, compose_assistant_tool_call_content, prepare_round_tools,
         resolve_round_request_id, resolve_tool_call_name, run_agent_loop, tool_results_to_input,
     };
     use crate::openai_types::{
@@ -1307,7 +1343,8 @@ mod tests {
     use crate::provider::{Provider, ProviderError, UnifiedEvent, UnifiedResponse};
     use crate::provider::{
         UnifiedContentDelta, UnifiedEventKind, UnifiedInputItemKind, UnifiedItemDelta,
-        UnifiedOutputItem, UnifiedOutputItemKind, UnifiedRequest, UnifiedRole, UnifiedUsageUpdate,
+        UnifiedOutputItem, UnifiedOutputItemKind, UnifiedRequest, UnifiedRole,
+        UnifiedSourceProtocol, UnifiedToolChoice, UnifiedUsageUpdate,
     };
     use crate::tool_invoker::ToolInvoker;
     use crate::types::{RequestHeaders, ToolRequest, ToolResponse};
@@ -1315,6 +1352,100 @@ mod tests {
     use crate::usage_types::{
         GenerateContentUsage, MessagesCacheCreation, MessagesServerToolUse, MessagesUsage,
     };
+
+    #[test]
+    fn initial_round_validates_required_and_named_choices_against_merged_functions() {
+        use axum::http::StatusCode;
+
+        const TOOL_SCHEMA: &str =
+            r#"{"description":"Look up a record","parameters":{"type":"object"}}"#;
+        let server_tools = HashMap::from([("lookup".into(), TOOL_SCHEMA.into())]);
+        for (choice, definitions, use_server_tools, expected_error) in [
+            (
+                json!("required"),
+                json!([]),
+                false,
+                Some("at least one available tool"),
+            ),
+            (json!("required"), json!([]), true, None),
+            (
+                json!({"type":"function","function":{"name":"lookup"}}),
+                json!([]),
+                true,
+                None,
+            ),
+            (
+                json!({"type":"function","function":{"name":"missing"}}),
+                json!([]),
+                true,
+                Some("`missing`"),
+            ),
+            (
+                json!({"type":"function","function":{"name":"client_lookup"}}),
+                json!([{"type":"function","function":{"name":"client_lookup","parameters":{"type":"object"}}}]),
+                false,
+                None,
+            ),
+        ] {
+            let mut request = crate::api::request_from_value(
+                &json!({
+                    "model":"test-model", "messages":[{"role":"user","content":"hello"}],
+                    "tools":definitions, "tool_choice":choice,
+                }),
+                UnifiedSourceProtocol::ChatCompletions,
+            )
+            .expect("parse Agent request");
+            let no_server_tools = HashMap::new();
+            let merged = prepare_round_tools(
+                &mut request,
+                if use_server_tools {
+                    &server_tools
+                } else {
+                    &no_server_tools
+                },
+                0,
+            );
+            if let Some(expected) = expected_error {
+                let Err(error) = merged else {
+                    panic!("expected rejection for {choice}");
+                };
+                let (status, detail) = error.public_error().expect("public error");
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(detail.code.as_deref(), Some("invalid_request"));
+                assert_eq!(detail.param.as_deref(), Some("tool_choice"));
+                assert!(detail.message.contains(expected), "{}", detail.message);
+            } else {
+                assert!(merged.is_ok(), "{choice} should be compatible");
+                let body =
+                    crate::api::request_to_value(&request, UnifiedSourceProtocol::ChatCompletions)
+                        .expect("encode prepared round");
+                assert_eq!(body["tool_choice"], choice);
+            }
+        }
+    }
+
+    #[test]
+    fn required_choice_allows_retained_native_responses_tools() {
+        let mut request = crate::api::request_from_value(
+            &json!({
+                "model":"test-model", "input":"hello", "tool_choice":"required",
+                "tools":[{"type":"custom","name":"client_lookup"}]
+            }),
+            UnifiedSourceProtocol::Responses,
+        )
+        .expect("parse native Responses tools");
+        assert!(prepare_round_tools(&mut request, &HashMap::new(), 0).is_ok());
+    }
+
+    #[test]
+    fn tool_choice_applies_to_the_first_model_call_only() {
+        let mut request = UnifiedRequest {
+            tool_choice: Some(UnifiedToolChoice::Required),
+            ..Default::default()
+        };
+        assert!(prepare_round_tools(&mut request, &HashMap::new(), 1).is_ok());
+        assert!(request.tool_choice.is_none());
+    }
 
     #[test]
     fn server_tool_results_share_a_user_boundary_only_within_the_same_round() {
@@ -1391,8 +1522,8 @@ mod tests {
     #[test]
     fn tool_round_preserves_callers_and_selects_one_candidate() {
         let mut request = crate::api::request_from_value(&json!({"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","input_schema":{},"allowed_callers":["direct"]}]}), crate::provider::UnifiedSourceProtocol::Messages).expect("request");
-        let maps = super::build_tool_maps(&request, &HashMap::new()).expect("maps");
-        super::set_request_tools(&mut request, maps.merged_tools.as_deref()).expect("tools");
+        let maps = super::build_tool_maps(&request, &HashMap::new());
+        super::set_request_tools(&mut request, maps.merged_tools.as_deref());
         let native = crate::api::request_to_value(
             &request,
             crate::provider::UnifiedSourceProtocol::Messages,

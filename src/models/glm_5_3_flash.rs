@@ -26,7 +26,7 @@ use crate::provider::{
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
-use super::profile_support::{is_chat_binding, validate_named_effort};
+use super::profile_support::{is_chat_binding, reject_top_k, validate_named_effort};
 
 // This profile follows Tencent Cloud's GLM guide for the TokenHub Chat route:
 // https://cloud.tencent.com/document/product/1823/132061#62f5454e-cb70-4280-8c28-5a4b6a2f181b
@@ -83,18 +83,7 @@ impl ModelProfile for Glm53FlashProfile {
             SUPPORTED_EFFORTS,
             display_model,
         )?;
-        if request.options.top_k.is_some()
-            || request
-                .source_extensions
-                .as_ref()
-                .and_then(|extra| extra.fields.get("top_k"))
-                .is_some_and(|value| !value.is_null())
-        {
-            return Err(unsupported_capability(
-                format!("{display_model} does not support top_k"),
-                "top_k",
-            ));
-        }
+        reject_top_k(request, display_model)?;
         validate_thinking(request, display_model)?;
         validate_request(request)?;
         encode_chat_request(request.clone()).map(Some)

@@ -2,18 +2,26 @@
 //!
 //! Source: <https://cloud.tencent.com/document/product/1823/132232>
 //!
-//! Binding: TokenHub / Chat Completions.
-//! Reasoning effort: not documented; forwarded unchanged.
+//! Binding: TokenHub / Chat Completions deployment `kimi-k3`.
+//! Reasoning effort: low, high, max; other standard levels are rejected.
 //! Sampling: forwarded unchanged.
 //! Thinking: the `thinking` parameter is rejected.
 
 use crate::models::{ModelProfile, ModelProfileError};
 use crate::openai_types::ChatCompletionRequest;
-use crate::provider::UnifiedRequest;
+use crate::provider::{ReasoningEffortLevel, UnifiedRequest};
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
-use super::profile_support::{is_chat_binding, to_chat_request, unsupported_capability};
+use super::profile_support::{
+    is_chat_binding, to_chat_request, unsupported_capability, validate_named_effort,
+};
+
+const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[
+    ReasoningEffortLevel::Low,
+    ReasoningEffortLevel::High,
+    ReasoningEffortLevel::Max,
+];
 
 /// Kimi K3 profile for its exact public model name.
 pub struct KimiK3Profile;
@@ -24,17 +32,32 @@ impl ModelProfile for KimiK3Profile {
         request: &UnifiedRequest,
         binding: &ModelBinding,
     ) -> Result<Option<ChatCompletionRequest>, ModelProfileError> {
-        if !is_chat_binding(binding, Upstream::Tokenhub) {
+        if !is_chat_binding(binding, Upstream::Tokenhub)
+            || !binding.upstream_model.eq_ignore_ascii_case("kimi-k3")
+        {
             return Ok(None);
         }
-        if request.options.thinking.is_some() {
-            return Err(unsupported_capability(
-                "Kimi K3 uses reasoning_effort; it does not accept the thinking parameter",
-                "thinking",
-            ));
-        }
+        validate_reasoning(request, &binding.public_model)?;
         to_chat_request(request).map(Some)
     }
+}
+
+/// TokenHub K3 and K2.8 Preview use the same documented reasoning controls.
+pub(super) fn validate_reasoning(
+    request: &UnifiedRequest,
+    model: &str,
+) -> Result<(), ModelProfileError> {
+    if request.options.thinking.is_some() {
+        return Err(unsupported_capability(
+            format!("{model} uses reasoning_effort; it does not accept the thinking parameter"),
+            "thinking",
+        ));
+    }
+    validate_named_effort(
+        request.options.reasoning_effort.as_ref(),
+        SUPPORTED_EFFORTS,
+        model,
+    )
 }
 
 #[cfg(test)]

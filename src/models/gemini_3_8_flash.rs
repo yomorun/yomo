@@ -5,13 +5,11 @@
 //! - <https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-8-flash>
 //!
 //! Binding: Google Vertex / Gemini generateContent.
-//! Reasoning effort: low, medium, high; `none`/`minimal` map to low, `xhigh`/`max` to high.
-//! Thinking: only `thinkingLevel`; `enabled`/budget values map to a level.
+//! Reasoning effort: low, medium, high; other levels are rejected.
+//! Thinking: only `thinkingLevel`; explicit token budgets and disabled thinking are rejected.
 //! Output: capped at 65,536 tokens.
 //! Conversation: assistant-message prefill is rejected.
 //! Aliases: registered for every Gemini text alias routed to `gemini-3.8-flash`.
-
-use log::debug;
 
 use crate::dialects::Dialect;
 use crate::dialects::google_vertex::types::VertexGenerateContentRequest;
@@ -21,8 +19,7 @@ use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
 use super::profile_support::{
-    ends_with_assistant_prefill, gemini_clamp_output_tokens, gemini_level_for_effort,
-    gemini_thinking_config, gemini_thinking_config_for_level, is_adaptive_thinking,
+    apply_gemini_reasoning_controls, ends_with_assistant_prefill, validate_gemini_output_tokens,
 };
 
 const GEMINI_38_FLASH_MODEL: &str = "gemini-3.8-flash";
@@ -54,47 +51,17 @@ impl ModelProfile for Gemini38FlashProfile {
             });
         }
 
-        let Some(generation) = dialect_request.generation_config.as_mut() else {
-            return Ok(());
-        };
-        let existing_include_thoughts = generation
-            .thinking_config
-            .as_ref()
-            .and_then(|config| config.include_thoughts);
-
-        let effort = request.options.reasoning_effort.as_ref();
-        let thinking = request.options.thinking.as_ref();
-        if effort.is_some() && thinking.is_some() && !is_adaptive_thinking(thinking) {
-            return Err(ModelProfileError::InvalidRequest {
-                message: format!(
-                    "{GEMINI_38_FLASH_MODEL} accepts only one of reasoning_effort or thinking"
-                ),
-                param: Some("reasoning_effort".to_owned()),
-            });
-        }
-        if effort.is_some() && is_adaptive_thinking(thinking) {
-            debug!(
-                "gemini profile: model={} ignoring adaptive thinking in favor of reasoning_effort",
-                GEMINI_38_FLASH_MODEL
-            );
-        }
-        if let Some(effort) = effort {
-            let level = gemini_level_for_effort(effort)?;
-            debug!(
-                "gemini profile: model={} effort={:?} -> thinking_level={:?}",
-                GEMINI_38_FLASH_MODEL, effort, level
-            );
-            generation.thinking_config = Some(gemini_thinking_config_for_level(
-                level,
-                existing_include_thoughts,
-            ));
-        } else if let Some(thinking) = thinking {
-            generation.thinking_config =
-                gemini_thinking_config(thinking, existing_include_thoughts)?;
-        }
-
-        gemini_clamp_output_tokens(generation, MAX_OUTPUT_TOKENS, GEMINI_38_FLASH_MODEL);
-        Ok(())
+        validate_gemini_output_tokens(
+            dialect_request.generation_config.as_ref(),
+            MAX_OUTPUT_TOKENS,
+            &binding.public_model,
+        )?;
+        apply_gemini_reasoning_controls(
+            request,
+            &mut dialect_request.generation_config,
+            &binding.public_model,
+            false,
+        )
     }
 }
 
@@ -170,13 +137,9 @@ mod tests {
     #[test]
     fn maps_documented_effort_levels_to_thinking_levels() {
         for (effort, expected) in [
-            ("none", VertexThinkingLevel::Low),
-            ("minimal", VertexThinkingLevel::Low),
             ("low", VertexThinkingLevel::Low),
             ("medium", VertexThinkingLevel::Medium),
             ("high", VertexThinkingLevel::High),
-            ("xhigh", VertexThinkingLevel::High),
-            ("max", VertexThinkingLevel::High),
         ] {
             let request = chat_request(json!({
                 "model": "gemini-3.8-flash",
@@ -190,65 +153,50 @@ mod tests {
     }
 
     #[test]
-    fn maps_thinking_budget_to_level_and_keeps_include_thoughts() {
-        for (budget, expected) in [
-            (0, Some(VertexThinkingLevel::Low)),
-            (1024, Some(VertexThinkingLevel::Low)),
-            (1025, Some(VertexThinkingLevel::Medium)),
-            (8192, Some(VertexThinkingLevel::Medium)),
-            (8193, Some(VertexThinkingLevel::High)),
+    fn rejects_unsupported_thinking_and_effort() {
+        for (controls, expected_param) in [
+            (json!({"reasoning_effort":"none"}), "reasoning_effort"),
+            (json!({"reasoning_effort":"minimal"}), "reasoning_effort"),
+            (json!({"reasoning_effort":"xhigh"}), "reasoning_effort"),
+            (json!({"thinking":{"type":"disabled"}}), "thinking.type"),
+            (
+                json!({"thinking":{"type":"enabled","budget_tokens":1024}}),
+                "thinking.budget_tokens",
+            ),
+            (
+                json!({"reasoning_effort":"high","thinking":{"type":"adaptive","display":"updates"}}),
+                "thinking.display",
+            ),
         ] {
-            let request = chat_request(json!({
-                "model": "gemini-3.8-flash",
-                "messages": [{"role": "user", "content": "hello"}],
-                "thinking": {"type": "enabled", "budget_tokens": budget, "include_thoughts": false}
-            }));
-            let config = thinking(adapt_38(&request).expect("convert budget")).expect("level");
-            assert_eq!(config.thinking_level, expected, "{budget}");
-            assert_eq!(config.thinking_budget, None, "{budget}");
-            assert_eq!(config.include_thoughts, Some(false), "{budget}");
+            let mut value =
+                json!({"model":"gemini-3.8-flash", "messages":[{"role":"user","content":"hello"}]});
+            value
+                .as_object_mut()
+                .expect("object")
+                .extend(controls.as_object().expect("controls").clone());
+            assert!(
+                matches!(adapt_38(&chat_request(value)), Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == expected_param)
+            );
         }
+    }
 
-        let dynamic = chat_request(json!({
-            "model": "gemini-3.8-flash",
-            "messages": [{"role": "user", "content": "hello"}],
-            "thinking": {"type": "enabled", "budget_tokens": -1}
-        }));
-        assert!(
-            thinking(adapt_38(&dynamic).expect("dynamic budget")).is_none(),
-            "dynamic thinking must leave the model default"
+    #[test]
+    fn rejects_excess_output_tokens_without_modifying_the_request() {
+        let request = chat_request(
+            json!({"model":"gemini-3.8-flash","messages":[{"role":"user","content":"hello"}],"max_tokens":128000}),
         );
-    }
-
-    #[test]
-    fn cannot_disable_thinking_so_low_is_the_floor() {
-        let disabled = chat_request(json!({
-            "model": "gemini-3.8-flash",
-            "messages": [{"role": "user", "content": "hello"}],
-            "thinking": {"type": "disabled"}
-        }));
-        let config = thinking(adapt_38(&disabled).expect("convert disabled")).expect("level");
-        assert_eq!(config.thinking_level, Some(VertexThinkingLevel::Low));
-    }
-
-    #[test]
-    fn clamps_output_tokens_to_the_model_limit() {
-        let request = chat_request(json!({
-            "model": "gemini-3.8-flash",
-            "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": 128000
-        }));
         let mut body = base_body(Some(128_000));
-        Gemini38FlashProfile
-            .adapt_gemini_generate_content_request(
-                &request,
-                &binding("gemini-3.8-flash"),
-                &mut body,
-            )
-            .expect("clamp output");
+        let result = Gemini38FlashProfile.adapt_gemini_generate_content_request(
+            &request,
+            &binding("gemini-3.8-flash"),
+            &mut body,
+        );
+        assert!(
+            matches!(result, Err(ModelProfileError::InvalidRequest { param: Some(param), .. }) if param == "max_output_tokens")
+        );
         assert_eq!(
             body.generation_config.expect("config").max_output_tokens,
-            Some(65_536)
+            Some(128_000)
         );
     }
 
@@ -273,7 +221,7 @@ mod tests {
             "model": "gemini-3.8-flash",
             "messages": [{"role": "user", "content": "hello"}],
             "reasoning_effort": "high",
-            "thinking": {"type": "adaptive", "display": "updates"}
+            "thinking": {"type": "adaptive"}
         }));
         let config = thinking(adapt_38(&request).expect("adaptive must not conflict with effort"))
             .expect("effort carries a level");

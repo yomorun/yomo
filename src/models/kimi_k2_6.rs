@@ -2,20 +2,21 @@
 //!
 //! Source: <https://cloud.tencent.com/document/product/1823/132232>
 //!
-//! Binding: TokenHub / Chat Completions.
+//! Binding: TokenHub / Chat Completions deployment `kimi-k2.6`.
 //! Reasoning effort: not supported; named effort is rejected.
 //! Thinking: enabled or disabled; `thinking.keep` accepts only `all`.
+//! Effort and budget that conflict with disabled thinking are rejected.
 //! Sampling: `max_tokens` is encoded through the model-specific extension field.
 
 use crate::models::{ModelProfile, ModelProfileError};
 use crate::openai_types::ChatCompletionRequest;
-use crate::provider::{ReasoningEffort, ReasoningEffortLevel, UnifiedRequest};
+use crate::provider::{ReasoningEffort, UnifiedRequest};
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
 use super::profile_support::{
     is_chat_binding, preserve_raw_thinking, set_max_tokens_field, to_chat_request,
-    unsupported_capability, validate_thinking_modes,
+    unsupported_capability, validate_thinking_effort_conflicts, validate_thinking_modes,
 };
 
 /// Kimi K2.6 profile for its exact public model name.
@@ -27,14 +28,16 @@ impl ModelProfile for KimiK26Profile {
         request: &UnifiedRequest,
         binding: &ModelBinding,
     ) -> Result<Option<ChatCompletionRequest>, ModelProfileError> {
-        if !is_chat_binding(binding, Upstream::Tokenhub) {
+        if !is_chat_binding(binding, Upstream::Tokenhub)
+            || !binding.upstream_model.eq_ignore_ascii_case("kimi-k2.6")
+        {
             return Ok(None);
         }
         if request
             .options
             .reasoning_effort
             .as_ref()
-            .is_some_and(is_named_effort)
+            .is_some_and(|effort| matches!(effort, ReasoningEffort::Named(_)))
         {
             return Err(unsupported_capability(
                 "Kimi K2.6 uses thinking rather than reasoning_effort",
@@ -44,8 +47,9 @@ impl ModelProfile for KimiK26Profile {
         validate_thinking_modes(
             request.options.thinking.as_ref(),
             &["enabled", "disabled"],
-            "Kimi K2.6",
+            &binding.public_model,
         )?;
+        validate_thinking_effort_conflicts(request, &binding.public_model)?;
         if let Some(thinking) = request.options.thinking.as_ref()
             && let Some(keep) = thinking.get("keep")
             && !keep.is_null()
@@ -62,21 +66,6 @@ impl ModelProfile for KimiK26Profile {
         preserve_raw_thinking(request, &mut chat_request);
         Ok(Some(chat_request))
     }
-}
-
-fn is_named_effort(effort: &ReasoningEffort) -> bool {
-    matches!(
-        effort,
-        ReasoningEffort::Named(
-            ReasoningEffortLevel::None
-                | ReasoningEffortLevel::Minimal
-                | ReasoningEffortLevel::Low
-                | ReasoningEffortLevel::Medium
-                | ReasoningEffortLevel::High
-                | ReasoningEffortLevel::XHigh
-                | ReasoningEffortLevel::Max
-        )
-    )
 }
 
 #[cfg(test)]

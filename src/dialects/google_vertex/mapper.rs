@@ -1678,9 +1678,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unified_vertex_preserves_interleaved_parts_and_cached_signature() {
+    async fn gemini_profile_preserves_encoded_vertex_parts_and_cached_signature() {
+        use crate::dialects::Dialect;
+        use crate::models::ModelProfileRegistry;
+        use crate::provider::UnifiedSourceProtocol;
+        use crate::serve_config::ModelBinding;
+        use crate::upstreams::Upstream;
+        use serde_json::json;
+
         let request = crate::api::request_from_value(&serde_json::json!({
             "model":"gemini-3.5-flash", "max_tokens":8192,
+            "thinking":{"type":"adaptive","include_thoughts":false},
+            "output_config":{"effort":"high"},
             "messages":[
                 {"role":"assistant","content":[
                     {"type":"text","text":"before"},
@@ -1689,15 +1698,28 @@ mod tests {
                 ]},
                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"done"}]}
             ]
-        }), crate::provider::UnifiedSourceProtocol::Messages).expect("request");
+        }), UnifiedSourceProtocol::Messages).expect("request");
         let signatures = Arc::new(Mutex::new(ThoughtSignatureStore::new(16)));
         signatures
             .lock()
             .expect("store")
             .insert("call-1".into(), "opaque-signature".into());
-        let body = build_unified_vertex_request(&request, &reqwest::Client::new(), &signatures)
+        let mut body = build_unified_vertex_request(&request, &reqwest::Client::new(), &signatures)
             .await
             .expect("Vertex");
+        let binding = ModelBinding {
+            public_model: "gemini-3.5-flash".into(),
+            model: "gemini-3.5-flash".into(),
+            provider: "google.global".into(),
+            upstream: Upstream::GoogleVertex,
+            upstream_model: "gemini-3.8-flash".into(),
+            dialect: Some(Dialect::GeminiGenerateContent),
+            label: "google.global.gemini-3.8-flash".into(),
+        };
+        ModelProfileRegistry::default()
+            .resolve(&binding.public_model)
+            .adapt_gemini_generate_content_request(&request, &binding, &mut body)
+            .expect("apply Gemini profile after the stateful mapping");
         assert_eq!(body.contents.len(), 2);
         assert_eq!(body.contents[0].parts.len(), 3);
         assert_eq!(body.contents[0].parts[0].text.as_deref(), Some("before"));
@@ -1714,12 +1736,12 @@ mod tests {
                 .name,
             "lookup"
         );
+        let wire = serde_json::to_value(body).expect("serialize adapted Vertex request");
         assert_eq!(
-            body.generation_config
-                .expect("generation")
-                .max_output_tokens,
-            Some(8192)
+            wire["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel":"HIGH", "includeThoughts":false})
         );
+        assert_eq!(wire["generationConfig"]["maxOutputTokens"], 8192);
     }
     use crate::openai_types::{
         ChatCompletionRequest, Content, FunctionDefinition, Message, Role, ToolCall,
