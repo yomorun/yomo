@@ -20,9 +20,9 @@ use crate::openai_types::{
 };
 use crate::provider::{FinishReason, ProviderError, ToolCall, UnifiedEvent, UnifiedResponse};
 use crate::provider::{
-    UnifiedCacheControl, UnifiedContentPart, UnifiedContentPartKind, UnifiedInputItemKind,
-    UnifiedMediaSource, UnifiedRequest, UnifiedRole, UnifiedSourceProtocol, UnifiedToolChoice,
-    UnifiedToolKind, UnifiedToolOutput,
+    UnifiedCacheControl, UnifiedContentPart, UnifiedContentPartKind, UnifiedInputItem,
+    UnifiedInputItemKind, UnifiedMediaSource, UnifiedRequest, UnifiedRole, UnifiedSourceProtocol,
+    UnifiedToolChoice, UnifiedToolKind, UnifiedToolOutput,
 };
 use crate::provider::{
     UnifiedContentDelta, UnifiedEnding, UnifiedEventKind, UnifiedEventTarget, UnifiedItemDelta,
@@ -338,6 +338,103 @@ const BEDROCK_THINKING_BLOCK_BINDING_MODELS: [&str; 7] = [
     "claude-sonnet-5-5",
 ];
 
+// Amazon Bedrock documents these capabilities separately. Match the actual
+// deployment ID, including AWS system inference profiles, not the public alias.
+// https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
+const CLAUDE_AUTOMATIC_CACHE_MODELS: &[&str] = &[
+    "claude-haiku-4-5-20251001-v1:0",
+    "claude-sonnet-4-6",
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-opus-5",
+    "claude-opus-5-5",
+    "claude-sonnet-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+];
+const CLAUDE_EXPLICIT_ONLY_CACHE_MODELS: &[&str] = &[
+    "claude-opus-4-5-20251101-v1:0",
+    "claude-opus-4-6-v1",
+    "claude-fable-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+];
+
+fn claude_model_name(model: &str) -> Option<&str> {
+    let id = if model.starts_with("arn:") {
+        let (resource, id) = model.rsplit_once('/')?;
+        if !(resource.ends_with(":foundation-model") || resource.ends_with(":inference-profile")) {
+            return None;
+        }
+        id
+    } else {
+        model
+    };
+    if id.starts_with("claude-") {
+        return Some(id);
+    }
+    let id = id.strip_prefix("anthropic.").or_else(|| {
+        let (scope, id) = id.split_once('.')?;
+        matches!(
+            scope,
+            "global" | "us" | "eu" | "apac" | "au" | "jp" | "ca" | "us-gov"
+        )
+        .then_some(id)?
+        .strip_prefix("anthropic.")
+    })?;
+    id.starts_with("claude-").then_some(id)
+}
+
+fn is_opaque_inference_target(model: &str) -> bool {
+    if model.starts_with("arn:") {
+        return model
+            .rsplit_once('/')
+            .is_some_and(|(resource, _)| resource.ends_with(":application-inference-profile"));
+    }
+    // Application profiles can also be invoked by their bare ID.
+    !model.contains('.') && claude_model_name(model).is_none()
+}
+
+fn supports_cache_points(model: &str) -> bool {
+    claude_model_name(model).is_some_and(|name| {
+        CLAUDE_AUTOMATIC_CACHE_MODELS.contains(&name)
+            || CLAUDE_EXPLICIT_ONLY_CACHE_MODELS.contains(&name)
+    })
+}
+
+// Claude supports a system role in conversation history on Opus 4.8 and
+// later releases. Do not hoist it: that changes what earlier turns saw.
+fn supports_history_system_messages(model: &str) -> bool {
+    matches!(
+        claude_model_name(model),
+        Some(
+            "claude-opus-4-8"
+                | "claude-opus-5"
+                | "claude-opus-5-5"
+                | "claude-sonnet-5"
+                | "claude-sonnet-5-5"
+                | "claude-haiku-5-5"
+                | "claude-fable-5"
+                | "claude-fable-5-1"
+                | "claude-fable-5-2"
+                | "claude-mythos-5"
+                | "claude-mythos-5-1"
+                | "claude-mythos-5-2"
+        )
+    )
+}
+
+fn top_level_cache_control(request: &UnifiedRequest) -> Option<&Value> {
+    request
+        .source_extensions
+        .as_ref()
+        .and_then(|extensions| extensions.fields.get("cache_control"))
+        .filter(|value| !value.is_null())
+}
+
 /// Build Claude extension fields for Bedrock Converse.
 ///
 /// Profiles validate model-specific constraints before encoding. Bedrock
@@ -346,17 +443,39 @@ pub fn additional_model_request_fields(
     request: &UnifiedRequest,
     bedrock_model: &str,
 ) -> Result<Option<Document>, String> {
-    if !bedrock_model.to_ascii_lowercase().contains("claude") {
-        return Ok(None);
+    let messages_cache = (request.source_protocol == Some(UnifiedSourceProtocol::Messages))
+        .then(|| top_level_cache_control(request))
+        .flatten();
+    if messages_cache.is_some()
+        && claude_model_name(bedrock_model).map_or_else(
+            || !is_opaque_inference_target(bedrock_model),
+            |name| CLAUDE_EXPLICIT_ONLY_CACHE_MODELS.contains(&name),
+        )
+    {
+        return Err("top-level cache_control is not supported by this Bedrock model; use block-level cache_control instead".into());
     }
-    passthrough_claude_fields(request, bedrock_model)
+    // An application inference profile can hide its model. Do not add our own
+    // controls for it, but let upstream validate a native caller's request.
+    if !bedrock_model.to_ascii_lowercase().contains("claude") {
+        return Ok(messages_cache.map(|cache| {
+            Document::Object(HashMap::from([(
+                "cache_control".into(),
+                json_value_to_document(cache),
+            )]))
+        }));
+    }
+    passthrough_claude_fields(request, bedrock_model, messages_cache)
 }
 
 fn passthrough_claude_fields(
     request: &UnifiedRequest,
     bedrock_model: &str,
+    messages_cache: Option<&Value>,
 ) -> Result<Option<Document>, String> {
     let mut fields = Map::new();
+    if let Some(cache) = messages_cache {
+        fields.insert("cache_control".into(), cache.clone());
+    }
     let extension_top_k = request
         .source_extensions
         .as_ref()
@@ -469,34 +588,237 @@ fn is_empty_reasoning_placeholder(
         })
 }
 
-/// Converse cache checkpoint for an IR cache breakpoint.
+fn new_cache_point(ttl: Option<CacheTtl>) -> CachePointBlock {
+    CachePointBlock::builder()
+        .r#type(CachePointType::Default)
+        .set_ttl(ttl)
+        .build()
+        .expect("cache point block carries its required type")
+}
+
+const UNSUPPORTED_OPENAI_CACHE_BREAKPOINT: &str = "prompt_cache_breakpoint is not supported by Bedrock Converse; omit it to use automatic prefix caching";
+
+/// Converse cache checkpoint for a native or compatible Anthropic cache hint.
 ///
 /// Anthropic and OpenAI-compatible clients mark the end of a cacheable prefix
 /// with `cache_control`; Converse instead requires an explicit `cachePoint`
-/// element placed right after the marked block. `Responses` breakpoints use the
-/// unrelated `prompt_cache_breakpoint` contract and are ignored, as are unknown
-/// cache types and TTLs (an unrecognized TTL falls back to the default 5m
-/// behavior).
-fn cache_point_block(cache: Option<&UnifiedCacheControl>) -> Option<CachePointBlock> {
-    let value = match cache? {
-        UnifiedCacheControl::Messages(value) | UnifiedCacheControl::ChatCompletions(value) => value,
-        UnifiedCacheControl::Responses(_) => return None,
-    };
-    if value.get("type").and_then(Value::as_str) != Some("ephemeral") {
-        return None;
+/// element placed right after the marked block. OpenAI breakpoints have a
+/// different retention contract and cannot be translated the same way.
+fn cache_point_block(
+    cache: Option<&UnifiedCacheControl>,
+) -> Result<Option<CachePointBlock>, String> {
+    match cache {
+        Some(UnifiedCacheControl::Responses(value)) if !value.is_null() => {
+            Err(UNSUPPORTED_OPENAI_CACHE_BREAKPOINT.into())
+        }
+        Some(
+            UnifiedCacheControl::Messages(value) | UnifiedCacheControl::ChatCompletions(value),
+        ) => anthropic_cache_point(value),
+        _ => Ok(None),
     }
-    let ttl = match value.get("ttl").and_then(Value::as_str) {
-        Some("5m") => Some(CacheTtl::FiveMinutes),
-        Some("1h") => Some(CacheTtl::OneHour),
-        _ => None,
+}
+
+fn anthropic_cache_point(value: &Value) -> Result<Option<CachePointBlock>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if value.get("type").and_then(Value::as_str) != Some("ephemeral") {
+        return Err("Bedrock Converse cache_control.type must be ephemeral".into());
+    }
+    let ttl = match value
+        .get("ttl")
+        .filter(|value| !value.is_null())
+        .map(Value::as_str)
+    {
+        Some(Some("5m")) => Some(CacheTtl::FiveMinutes),
+        Some(Some("1h")) => Some(CacheTtl::OneHour),
+        None => None,
+        _ => return Err("Bedrock Converse cache_control.ttl must be 5m or 1h".into()),
     };
-    Some(
-        CachePointBlock::builder()
-            .r#type(CachePointType::Default)
-            .set_ttl(ttl)
-            .build()
-            .expect("cache point block carries its required type"),
-    )
+    Ok(Some(new_cache_point(ttl)))
+}
+
+fn is_native_system_message(request: &UnifiedRequest, item: &UnifiedInputItem) -> bool {
+    request.source_protocol == Some(UnifiedSourceProtocol::Messages)
+        && item
+            .message
+            .as_ref()
+            .is_some_and(|message| message.role == UnifiedRole::System)
+        && matches!(
+            item.kind,
+            UnifiedInputItemKind::Message {
+                role: UnifiedRole::System,
+                ..
+            }
+        )
+}
+
+fn history_system_cache_point(item: &UnifiedInputItem) -> Result<Option<CachePointBlock>, String> {
+    let Some(extensions) = item
+        .source_extensions
+        .as_ref()
+        .filter(|extensions| extensions.protocol == UnifiedSourceProtocol::Messages)
+    else {
+        return Ok(None);
+    };
+    let fields = &extensions.fields;
+    if fields
+        .get("clear_at")
+        .is_some_and(|value| !value.is_null() && value != "never")
+    {
+        return Err("mid-conversation system clear_at is not supported by Bedrock Converse".into());
+    }
+    if fields
+        .get("output_config")
+        .is_some_and(|value| !value.is_null() && !value.as_object().is_some_and(Map::is_empty))
+    {
+        return Err(
+            "mid-conversation system output_config is not supported by Bedrock Converse".into(),
+        );
+    }
+    fields
+        .get("cache_control")
+        .map_or(Ok(None), anthropic_cache_point)
+}
+
+fn reject_openai_breakpoints(request: &UnifiedRequest) -> Result<(), String> {
+    for item in request.instructions.iter().flatten().chain(&request.input) {
+        let parts = match &item.kind {
+            UnifiedInputItemKind::Message { content, .. } => content.as_slice(),
+            UnifiedInputItemKind::FunctionCallOutput {
+                output: UnifiedToolOutput::Content(content),
+                ..
+            } => content.as_slice(),
+            UnifiedInputItemKind::Reasoning { content, .. } => {
+                content.as_deref().unwrap_or_default()
+            }
+            _ => &[],
+        };
+        for part in parts {
+            // The Chat parser keeps this OpenAI extension on the original block.
+            if matches!(&part.cache_control, Some(UnifiedCacheControl::Responses(value)) if !value.is_null())
+                || part.source_extensions.as_ref().is_some_and(|extensions| {
+                    extensions.protocol == UnifiedSourceProtocol::ChatCompletions
+                        && extensions
+                            .fields
+                            .get("prompt_cache_breakpoint")
+                            .is_some_and(|value| !value.is_null())
+                })
+            {
+                return Err(UNSUPPORTED_OPENAI_CACHE_BREAKPOINT.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn allows_openai_auto_caching(request: &UnifiedRequest) -> Result<bool, String> {
+    if !matches!(
+        request.source_protocol,
+        Some(UnifiedSourceProtocol::ChatCompletions | UnifiedSourceProtocol::Responses)
+    ) {
+        return Ok(false);
+    }
+    if top_level_cache_control(request).is_some() {
+        return Err(
+            "top-level cache_control requires the Messages protocol on Bedrock Converse".into(),
+        );
+    }
+    let options = request
+        .source_extensions
+        .as_ref()
+        .and_then(|extensions| extensions.fields.get("prompt_cache_options"))
+        .filter(|options| !options.is_null());
+    if let Some(options) = options {
+        if !options.is_object() {
+            return Err("prompt_cache_options must be an object".into());
+        }
+        if options.get("ttl").is_some_and(|ttl| !ttl.is_null()) {
+            return Err("prompt_cache_options.ttl is not supported by Bedrock Converse; omit it to use the default cache TTL".into());
+        }
+    }
+    let mode = options
+        .and_then(|options| options.get("mode"))
+        .filter(|mode| !mode.is_null());
+    reject_openai_breakpoints(request)?;
+    match mode.map(Value::as_str) {
+        None | Some(Some("implicit")) => Ok(true),
+        Some(Some("explicit")) => Ok(false),
+        _ => Err("prompt_cache_options.mode must be implicit or explicit".into()),
+    }
+}
+
+/// Encode a request for a concrete Bedrock deployment, including its caching policy.
+pub(super) fn unified_to_model_converse_request(
+    request: &UnifiedRequest,
+    bedrock_model: &str,
+) -> Result<ConverseRequestParts, String> {
+    let supports_cache = supports_cache_points(bedrock_model);
+    let auto_cache = allows_openai_auto_caching(request)? && supports_cache;
+    let mut parts = unified_to_converse_request(request)?;
+    if supports_cache
+        && !supports_history_system_messages(bedrock_model)
+        && parts
+            .messages
+            .iter()
+            .any(|message| message.role().as_str() == "system")
+    {
+        return Err("Unexpected role \"system\" in messages: this Bedrock model does not support mid-conversation system messages".into());
+    }
+    parts.additional_model_request_fields =
+        additional_model_request_fields(request, bedrock_model)?;
+    if auto_cache && !has_encoded_cache_points(&parts) {
+        add_openai_cache_points(&mut parts);
+    }
+    Ok(parts)
+}
+
+fn has_encoded_cache_points(parts: &ConverseRequestParts) -> bool {
+    parts
+        .system
+        .iter()
+        .flatten()
+        .any(|block| matches!(block, SystemContentBlock::CachePoint(_)))
+        || parts.tool_config.as_ref().is_some_and(|config| {
+            config
+                .tools()
+                .iter()
+                .any(|tool| matches!(tool, ConverseTool::CachePoint(_)))
+        })
+        || parts
+            .messages
+            .iter()
+            .flat_map(ConverseMessage::content)
+            .any(|block| matches!(block, ContentBlock::CachePoint(_)))
+}
+
+fn add_openai_cache_points(parts: &mut ConverseRequestParts) {
+    // Bedrock evaluates tools before system, so the system point covers both.
+    if let Some(system) = parts.system.as_mut().filter(|system| !system.is_empty()) {
+        system.push(SystemContentBlock::CachePoint(new_cache_point(None)));
+    } else if let Some(tools) = parts
+        .tool_config
+        .as_mut()
+        .filter(|config| !config.tools.is_empty())
+    {
+        tools
+            .tools
+            .push(ConverseTool::CachePoint(new_cache_point(None)));
+    }
+
+    // Append after the whole user message, including a batch of tool results.
+    // Do not move the point back across an assistant prefill or its reasoning.
+    if let Some(message) = parts.messages.last_mut()
+        && message.role == ConversationRole::User
+        && matches!(
+            message.content.last(),
+            Some(ContentBlock::Text(_) | ContentBlock::Image(_) | ContentBlock::ToolResult(_))
+        )
+    {
+        message
+            .content
+            .push(ContentBlock::CachePoint(new_cache_point(None)));
+    }
 }
 
 /// Encode ordered unified items directly, preserving thinking signatures and
@@ -506,12 +828,13 @@ pub fn unified_to_converse_request(
 ) -> Result<ConverseRequestParts, String> {
     let mut messages: Vec<ConverseMessage> = Vec::new();
     let mut system = Vec::new();
-    let mut current: Option<(ConversationRole, Option<String>, Vec<ContentBlock>)> = None;
+    let mut current: Option<ConverseMessageParts<'_>> = None;
+    let native_messages = request.source_protocol == Some(UnifiedSourceProtocol::Messages);
     for item in request.instructions.iter().flatten().chain(&request.input) {
         let boundary = item
             .message
             .as_ref()
-            .map(|message| message.message_id.clone());
+            .map(|message| message.message_id.as_str());
         if let UnifiedInputItemKind::Reasoning {
             summary,
             content,
@@ -528,6 +851,27 @@ pub fn unified_to_converse_request(
             return Err("provider reasoning history cannot be represented".into());
         }
         let (role, blocks) = match &item.kind {
+            UnifiedInputItemKind::Message { content, .. }
+                if is_native_system_message(request, item) =>
+            {
+                let mut blocks = Vec::new();
+                let message_point = history_system_cache_point(item)?;
+                for part in content {
+                    let UnifiedContentPartKind::Text { text, .. } = &part.kind else {
+                        return Err("mid-conversation system content requires text".into());
+                    };
+                    append_message_text(&mut blocks, text, part.cache_control.as_ref())?;
+                }
+                append_message_cache_point(&mut blocks, message_point)?;
+                if blocks.is_empty() {
+                    return Err(
+                        "mid-conversation system content must contain at least one text block"
+                            .into(),
+                    );
+                }
+                // Older SDKs encode this role via their forward-compatible enum value.
+                (ConversationRole::from("system"), blocks)
+            }
             UnifiedInputItemKind::Message {
                 role: UnifiedRole::System | UnifiedRole::Developer,
                 content,
@@ -540,10 +884,14 @@ pub fn unified_to_converse_request(
                     if !text.is_empty() {
                         system.push(SystemContentBlock::Text(text.clone()));
                     }
-                    if !system.is_empty()
-                        && let Some(cache_point) = cache_point_block(part.cache_control.as_ref())
-                    {
-                        system.push(SystemContentBlock::CachePoint(cache_point));
+                    if let Some(point) = cache_point_block(part.cache_control.as_ref())? {
+                        match system.last() {
+                            Some(SystemContentBlock::CachePoint(existing)) => {
+                                check_checkpoint_ttl(existing, &point)?;
+                            }
+                            Some(_) => system.push(SystemContentBlock::CachePoint(point)),
+                            None => return Err("cache_control on empty system text has no preceding system content in Bedrock Converse".into()),
+                        }
                     }
                 }
                 continue;
@@ -556,29 +904,9 @@ pub fn unified_to_converse_request(
                         return Err("tool results require function_call_output items".into());
                     }
                 };
-                (
-                    role,
-                    content
-                        .iter()
-                        .filter(|part| {
-                            !matches!(
-                                &part.kind,
-                                UnifiedContentPartKind::Text { text, .. } if text.is_empty()
-                            ) && !matches!(
-                                &part.kind,
-                                UnifiedContentPartKind::Thinking { text, .. } if text.is_empty()
-                            ) && !matches!(
-                                &part.kind,
-                                UnifiedContentPartKind::Other { part_type, .. }
-                                    if part_type == "pending"
-                            )
-                        })
-                        .map(unified_content_blocks)
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into_iter()
-                        .flatten()
-                        .collect(),
-                )
+                let blocks =
+                    conversation_content(&mut current, &role, boundary, content, native_messages)?;
+                (role, blocks)
             }
             UnifiedInputItemKind::FunctionCall {
                 call_id,
@@ -597,7 +925,10 @@ pub fn unified_to_converse_request(
                     .map_err(|error| error.to_string())?;
                 (
                     ConversationRole::Assistant,
-                    block_with_cache_point(ContentBlock::ToolUse(block), cache_control.as_ref()),
+                    block_with_cache_point(
+                        ContentBlock::ToolUse(block),
+                        cache_point_block(cache_control.as_ref())?,
+                    ),
                 )
             }
             UnifiedInputItemKind::FunctionCallOutput {
@@ -607,30 +938,11 @@ pub fn unified_to_converse_request(
                 cache_control,
                 ..
             } => {
-                let content = match output {
-                    UnifiedToolOutput::Text(text) if text.is_empty() => Vec::new(),
-                    UnifiedToolOutput::Text(text) => {
-                        vec![ToolResultContentBlock::Text(text.clone())]
-                    }
-                    UnifiedToolOutput::Json(value) => {
-                        vec![ToolResultContentBlock::Json(json_value_to_document(value))]
-                    }
-                    UnifiedToolOutput::Content(parts) => parts
-                        .iter()
-                        .filter_map(|part| match &part.kind {
-                            UnifiedContentPartKind::Text { text, .. } if text.is_empty() => None,
-                            UnifiedContentPartKind::Text { text, .. } => {
-                                Some(Ok(ToolResultContentBlock::Text(text.clone())))
-                            }
-                            _ => Some(Err(
-                                "tool-result content mapping is not established".to_owned()
-                            )),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    UnifiedToolOutput::Missing => {
-                        return Err("tool output is required".into());
-                    }
-                };
+                let (content, tail_point) = tool_result_content(output)?;
+                let outer_point = cache_point_block(cache_control.as_ref())?;
+                if let (Some(outer), Some(tail)) = (&outer_point, &tail_point) {
+                    check_checkpoint_ttl(outer, tail)?;
+                }
                 let block = ToolResultBlock::builder()
                     .tool_use_id(call_id)
                     .set_content(Some(content))
@@ -645,19 +957,15 @@ pub fn unified_to_converse_request(
                     .map_err(|error| error.to_string())?;
                 (
                     ConversationRole::User,
-                    block_with_cache_point(ContentBlock::ToolResult(block), cache_control.as_ref()),
+                    block_with_cache_point(
+                        ContentBlock::ToolResult(block),
+                        outer_point.or(tail_point),
+                    ),
                 )
             }
             _ => return Err("input item cannot be represented".into()),
         };
-        let same_message = current
-            .as_ref()
-            .is_some_and(|(previous_role, previous_boundary, _)| {
-                *previous_role == role
-                    && (role == ConversationRole::Assistant
-                        || (boundary.is_some() && *previous_boundary == boundary))
-            });
-        if !same_message {
+        if !same_converse_message(current.as_ref(), &role, boundary) {
             if let Some((role, _, blocks)) = current.take() {
                 if !blocks.is_empty() {
                     messages.push(converse_message(role, blocks)?);
@@ -677,6 +985,9 @@ pub fn unified_to_converse_request(
     if messages.is_empty() {
         return Err("request has no convertible messages".into());
     }
+    if messages[0].role().as_str() == "system" {
+        return Err("Unexpected role \"system\" as the first Bedrock Converse message after empty content was removed; use top-level system for opening instructions".into());
+    }
     let mut tools = Vec::new();
     for tool in request.tools.iter().flatten() {
         let UnifiedToolKind::Function {
@@ -695,7 +1006,7 @@ pub fn unified_to_converse_request(
             .build()
             .map_err(|error| error.to_string())?;
         tools.push(ConverseTool::ToolSpec(spec));
-        if let Some(cache_point) = cache_point_block(tool.cache_control.as_ref()) {
+        if let Some(cache_point) = cache_point_block(tool.cache_control.as_ref())? {
             tools.push(ConverseTool::CachePoint(cache_point));
         }
     }
@@ -747,24 +1058,147 @@ pub fn unified_to_converse_request(
     })
 }
 
+type ConverseMessageParts<'a> = (ConversationRole, Option<&'a str>, Vec<ContentBlock>);
+
+fn same_converse_message(
+    current: Option<&ConverseMessageParts<'_>>,
+    role: &ConversationRole,
+    boundary: Option<&str>,
+) -> bool {
+    current.is_some_and(|(previous_role, previous_boundary, _)| {
+        previous_role == role
+            && (*role == ConversationRole::Assistant
+                || (boundary.is_some() && *previous_boundary == boundary))
+    })
+}
+
+fn conversation_content(
+    current: &mut Option<ConverseMessageParts<'_>>,
+    role: &ConversationRole,
+    boundary: Option<&str>,
+    parts: &[UnifiedContentPart],
+    native_messages: bool,
+) -> Result<Vec<ContentBlock>, String> {
+    let joins_current = same_converse_message(current.as_ref(), role, boundary);
+    let mut blocks = Vec::new();
+    for part in parts {
+        match &part.kind {
+            UnifiedContentPartKind::Text { text, .. } => {
+                if text.is_empty()
+                    && blocks.is_empty()
+                    && joins_current
+                    && let Some((_, _, previous)) = current.as_mut()
+                {
+                    // Messages parsing can split the same wire message into multiple IR items.
+                    append_message_text(previous, text, part.cache_control.as_ref())?;
+                } else {
+                    append_message_text(&mut blocks, text, part.cache_control.as_ref())?;
+                }
+            }
+            UnifiedContentPartKind::Thinking { text, signature }
+                if text.is_empty()
+                    && (!native_messages || signature.as_deref().is_none_or(str::is_empty)) => {}
+            UnifiedContentPartKind::Other { part_type, .. } if part_type == "pending" => {}
+            _ => blocks.extend(block_with_cache_point(
+                unified_content_block(part)?,
+                cache_point_block(part.cache_control.as_ref())?,
+            )),
+        }
+    }
+    Ok(blocks)
+}
+
+fn append_message_text(
+    blocks: &mut Vec<ContentBlock>,
+    text: &str,
+    cache: Option<&UnifiedCacheControl>,
+) -> Result<(), String> {
+    if !text.is_empty() {
+        blocks.push(ContentBlock::Text(text.to_owned()));
+    }
+    append_message_cache_point(blocks, cache_point_block(cache)?)
+}
+
+fn append_message_cache_point(
+    blocks: &mut Vec<ContentBlock>,
+    point: Option<CachePointBlock>,
+) -> Result<(), String> {
+    if let Some(point) = point {
+        match blocks.last() {
+            Some(ContentBlock::CachePoint(existing)) => check_checkpoint_ttl(existing, &point)?,
+            Some(_) => blocks.push(ContentBlock::CachePoint(point)),
+            None => {
+                return Err(
+                    "cache_control has no preceding content in the same Bedrock Converse message"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_checkpoint_ttl(left: &CachePointBlock, right: &CachePointBlock) -> Result<(), String> {
+    if left.ttl().unwrap_or(&CacheTtl::FiveMinutes) != right.ttl().unwrap_or(&CacheTtl::FiveMinutes)
+    {
+        return Err("conflicting cache_control TTLs at the same prefix boundary".into());
+    }
+    Ok(())
+}
+
 /// Append the Converse cache checkpoint that closes the prefix a block marks.
 fn block_with_cache_point(
     block: ContentBlock,
-    cache: Option<&UnifiedCacheControl>,
+    cache: Option<CachePointBlock>,
 ) -> Vec<ContentBlock> {
     let mut blocks = vec![block];
-    if let Some(cache_point) = cache_point_block(cache) {
+    if let Some(cache_point) = cache {
         blocks.push(ContentBlock::CachePoint(cache_point));
     }
     blocks
 }
 
-/// Encode one content part, followed by its cache checkpoint when it marks one.
-fn unified_content_blocks(part: &UnifiedContentPart) -> Result<Vec<ContentBlock>, String> {
-    Ok(block_with_cache_point(
-        unified_content_block(part)?,
-        part.cache_control.as_ref(),
-    ))
+fn tool_result_content(
+    output: &UnifiedToolOutput,
+) -> Result<(Vec<ToolResultContentBlock>, Option<CachePointBlock>), String> {
+    let mut content = Vec::new();
+    let mut tail_point = None;
+    match output {
+        UnifiedToolOutput::Text(text) if text.is_empty() => {}
+        UnifiedToolOutput::Text(text) => content.push(ToolResultContentBlock::Text(text.clone())),
+        UnifiedToolOutput::Json(value) => {
+            content.push(ToolResultContentBlock::Json(json_value_to_document(value)));
+        }
+        UnifiedToolOutput::Content(parts) => {
+            for part in parts {
+                let UnifiedContentPartKind::Text { text, .. } = &part.kind else {
+                    return Err("tool-result content mapping is not established".into());
+                };
+                let point = cache_point_block(part.cache_control.as_ref())?;
+                if text.is_empty() {
+                    if let Some(point) = point {
+                        if content.is_empty() {
+                            return Err("cache_control on empty tool-result text has no preceding tool-result content in Bedrock Converse".into());
+                        }
+                        if let Some(existing) = &tail_point {
+                            check_checkpoint_ttl(existing, &point)?;
+                        } else {
+                            tail_point = Some(point);
+                        }
+                    }
+                    continue;
+                }
+                // Converse only allows the checkpoint after the complete toolResult.
+                if tail_point.is_some() {
+                    return Err("cache_control inside a tool result is only supported on its last non-empty content block".into());
+                }
+                content.push(ToolResultContentBlock::Text(text.clone()));
+                tail_point = point;
+            }
+        }
+        UnifiedToolOutput::Missing => return Err("tool output is required".into()),
+    }
+    Ok((content, tail_point))
 }
 
 fn unified_content_block(part: &UnifiedContentPart) -> Result<ContentBlock, String> {
@@ -1526,6 +1960,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::api::request_from_value;
     use crate::provider::{
         UnifiedInputItem, UnifiedMessageBoundary, UnifiedSourceExtensions, UnifiedSourceProtocol,
         UnifiedTool,
@@ -2777,6 +3212,638 @@ mod tests {
                 messages
             ))
             .is_empty()
+        );
+    }
+
+    const SONNET: &str = "global.anthropic.claude-sonnet-5-5";
+
+    #[test]
+    fn system_checkpoint_on_empty_text_preserves_the_prefix_boundary() {
+        let request = request_from_value(
+            &json!({"model":"alias","system":[
+            {"type":"text","text":"fixed"},
+            {"type":"text","text":"","cache_control":{"type":"ephemeral","ttl":"1h"}},
+            {"type":"text","text":"variable"}
+        ],"messages":[{"role":"user","content":"ask"}]}),
+            UnifiedSourceProtocol::Messages,
+        )
+        .expect("Messages request");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert!(matches!(parts.system.as_deref(),
+            Some([SystemContentBlock::Text(fixed), SystemContentBlock::CachePoint(point), SystemContentBlock::Text(variable)])
+             if fixed == "fixed" && variable == "variable" && point.ttl() == Some(&CacheTtl::OneHour)));
+    }
+
+    #[test]
+    fn message_checkpoint_on_empty_text_preserves_the_boundary_in_both_ingress_formats() {
+        let message = json!({"role":"user","content":[
+            {"type":"text","text":"fixed"},
+            {"type":"text","text":"","cache_control":{"type":"ephemeral"}},
+            {"type":"text","text":"variable"}
+        ]});
+        for protocol in [
+            UnifiedSourceProtocol::ChatCompletions,
+            UnifiedSourceProtocol::Messages,
+        ] {
+            let request =
+                request_from_value(&json!({"model":"alias","messages":[message]}), protocol)
+                    .expect("ingress request");
+            let parts =
+                unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+            assert!(matches!(parts.messages[0].content(),
+                [ContentBlock::Text(fixed), ContentBlock::CachePoint(_), ContentBlock::Text(variable)]
+                if fixed == "fixed" && variable == "variable"));
+        }
+    }
+
+    #[test]
+    fn openai_auto_caching_ignores_markers_on_disabled_tools() {
+        for (mode, expected_checkpoint) in [("implicit", true), ("explicit", false)] {
+            let raw = json!({"model":"alias","messages":[{"role":"user","content":"ask"}],
+                "prompt_cache_options":{"mode":mode},"tool_choice":"none",
+                "tools":[{"type":"function","cache_control":{"type":"ephemeral"},
+                    "function":{"name":"lookup","parameters":{"type":"object"}}}]});
+            let request = request_from_value(&raw, UnifiedSourceProtocol::ChatCompletions)
+                .expect("Chat request");
+            let parts =
+                unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+            assert!(parts.tool_config.is_none());
+            assert_eq!(has_encoded_cache_points(&parts), expected_checkpoint);
+        }
+    }
+
+    #[test]
+    fn conversation_rejects_cache_control_without_a_representable_boundary() {
+        let messages = request_from_value(&json!({"model":"alias","system":"base","messages":[
+            {"role":"user","content":[{"type":"text","text":"","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+            {"role":"system","content":"policy"},
+            {"role":"user","content":"ask"}
+        ]}), UnifiedSourceProtocol::Messages).expect("Messages request");
+        for model in [SONNET, "global.anthropic.claude-sonnet-4-6"] {
+            let err = unified_to_model_converse_request(&messages, model)
+                .expect_err("unplaceable checkpoint");
+            assert!(
+                err.contains("cache_control has no preceding content"),
+                "{err}"
+            );
+        }
+
+        for mode in ["implicit", "explicit"] {
+            let chat = request_from_value(
+                &json!({"model":"alias","prompt_cache_options":{"mode":mode},"messages":[
+                    {"role":"user","content":[
+                        {"type":"text","text":"","cache_control":{"type":"ephemeral"}},
+                        {"type":"text","text":"ask"}
+                    ]}
+                ]}),
+                UnifiedSourceProtocol::ChatCompletions,
+            )
+            .expect("Chat request");
+            let err = unified_to_model_converse_request(&chat, SONNET)
+                .expect_err("unplaceable checkpoint");
+            assert!(
+                err.contains("cache_control has no preceding content"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn converse_checks_the_first_encoded_message_after_filtering_empty_turns() {
+        let request = request_from_value(
+            &json!({"model":"alias","messages":[
+                {"role":"user","content":[{"type":"text","text":"","custom_marker":true}]},
+                {"role":"system","content":"policy"},
+                {"role":"user","content":"ask"}
+            ]}),
+            UnifiedSourceProtocol::Messages,
+        )
+        .expect("Messages request");
+        for model in [SONNET, "global.anthropic.claude-sonnet-4-6"] {
+            let err = unified_to_model_converse_request(&request, model)
+                .expect_err("leading system is illegal");
+            assert!(err.contains("first Bedrock Converse message"), "{err}");
+        }
+    }
+
+    #[test]
+    fn converse_rejects_empty_system_and_tool_result_boundaries_without_content() {
+        let marked_empty = json!({"type":"text","text":"","cache_control":{"type":"ephemeral"}});
+        let system = request_from_value(
+            &json!({"model":"alias","system":[marked_empty],
+                "messages":[{"role":"user","content":"ask"}]
+            }),
+            UnifiedSourceProtocol::Messages,
+        )
+        .expect("Messages request");
+        assert!(
+            unified_to_model_converse_request(&system, SONNET)
+                .expect_err("empty system boundary")
+                .contains("cache_control on empty system text")
+        );
+
+        let tool = request_from_value(
+            &chat_request_with_tool_result(json!([marked_empty])),
+            UnifiedSourceProtocol::ChatCompletions,
+        )
+        .expect("Chat request");
+        assert!(
+            unified_to_model_converse_request(&tool, SONNET)
+                .expect_err("empty tool result boundary")
+                .contains("cache_control on empty tool-result text")
+        );
+    }
+
+    #[test]
+    fn native_system_message_cache_control_sets_a_checkpoint_at_the_end() {
+        let request = request_from_value(&json!({"model":"alias","messages":[
+            {"role":"user","content":"ask"},
+            {"role":"system","content":"update","clear_at":"never","cache_control":{"type":"ephemeral","ttl":"1h"}}
+        ]}), UnifiedSourceProtocol::Messages).expect("Messages request");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert_eq!(parts.messages[1].role().as_str(), "system");
+        assert!(
+            matches!(parts.messages[1].content(), [ContentBlock::Text(text), ContentBlock::CachePoint(point)]
+            if text == "update" && point.ttl() == Some(&CacheTtl::OneHour))
+        );
+    }
+
+    #[test]
+    fn converse_rejects_system_controls_it_cannot_honor() {
+        let cases = [
+            ("clear_at", json!("next_user_message"), json!("temporary")),
+            ("output_config", json!({"effort":"low"}), json!([])),
+        ];
+        for (field, value, content) in cases {
+            let mut system = json!({"role":"system","content":content});
+            system[field] = value;
+            let request = request_from_value(
+                &json!({"model":"alias","messages":[
+                    {"role":"user","content":"ask"},system
+                ]}),
+                UnifiedSourceProtocol::Messages,
+            )
+            .expect("Messages request");
+            assert!(
+                unified_to_model_converse_request(&request, SONNET)
+                    .expect_err("unsupported system control")
+                    .contains(field)
+            );
+        }
+    }
+
+    #[test]
+    fn openai_fixed_checkpoint_is_shared_when_only_the_question_changes() {
+        let system = "Keep the output short.";
+        for protocol in [
+            UnifiedSourceProtocol::ChatCompletions,
+            UnifiedSourceProtocol::Responses,
+        ] {
+            let encode = |question| {
+                let raw = match protocol {
+                    UnifiedSourceProtocol::ChatCompletions => json!({
+                        "model":"public-alias", "messages":[
+                            {"role":"system","content":system},{"role":"user","content":question}
+                        ], "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+                    }),
+                    UnifiedSourceProtocol::Responses => json!({
+                        "model":"public-alias", "instructions":system, "input":question,
+                        "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
+                    }),
+                    UnifiedSourceProtocol::Messages => unreachable!(),
+                };
+                let request = request_from_value(&raw, protocol).expect("OpenAI request");
+                assert!(request.source_extensions.is_none());
+                unified_to_model_converse_request(&request, SONNET).expect("Converse request")
+            };
+            let first = encode("first question");
+            let next = encode("other question");
+            assert_eq!(first.system, next.system);
+            assert_eq!(first.tool_config, next.tool_config);
+            assert_ne!(first.messages, next.messages);
+            assert!(
+                matches!(first.system.as_deref(), Some([SystemContentBlock::Text(text), SystemContentBlock::CachePoint(point)])
+                if text == system && point.ttl().is_none())
+            );
+            assert!(matches!(
+                first.tool_config.expect("tools").tools.as_slice(),
+                [ConverseTool::ToolSpec(_)]
+            ));
+            assert!(
+                matches!(next.messages[0].content(), [ContentBlock::Text(text), ContentBlock::CachePoint(point)]
+                if text == "other question" && point.ttl().is_none())
+            );
+            assert!(next.additional_model_request_fields.is_none());
+        }
+    }
+
+    #[test]
+    fn rolling_checkpoint_moves_after_each_complete_tool_result_batch() {
+        let mut input = vec![json!({"type":"message","role":"user","content":"start"})];
+        let mut previous = Vec::new();
+        for turn in 0..3 {
+            if turn > 0 {
+                for id in ['a', 'b'] {
+                    input.push(json!({"type":"function_call","call_id":format!("{id}-{turn}"),"name":"lookup","arguments":"{}"}));
+                }
+                for id in ['a', 'b'] {
+                    input.push(json!({"type":"function_call_output","call_id":format!("{id}-{turn}"),"output":format!("result {id}-{turn}")}));
+                }
+            }
+            let request = request_from_value(
+                &json!({"model":"alias", "input":input}),
+                UnifiedSourceProtocol::Responses,
+            )
+            .expect("Responses request");
+            let mut parts =
+                unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+            let last = parts.messages.last_mut().expect("user message");
+            assert!(
+                matches!(last.content.pop(), Some(ContentBlock::CachePoint(point)) if point.ttl().is_none())
+            );
+            if turn > 0 {
+                assert!(
+                    matches!(last.content(), [ContentBlock::ToolResult(a), ContentBlock::ToolResult(b)]
+                    if a.tool_use_id == format!("a-{turn}") && b.tool_use_id == format!("b-{turn}"))
+                );
+            }
+            assert!(parts.messages.starts_with(&previous));
+            assert_eq!(
+                parts.messages,
+                unified_to_converse_request(&request)
+                    .expect("unmarked request")
+                    .messages
+            );
+            previous = parts.messages;
+        }
+    }
+
+    #[test]
+    fn openai_tools_only_anchor_and_no_rolling_checkpoint_on_assistant_prefill() {
+        let request = request_from_value(&json!({
+            "model":"alias", "messages":[{"role":"user","content":"ask"},{"role":"assistant","content":"prefill"}],
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+        }), UnifiedSourceProtocol::ChatCompletions).expect("Chat request");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert!(
+            matches!(parts.tool_config.expect("tools").tools.as_slice(), [ConverseTool::ToolSpec(_), ConverseTool::CachePoint(point)] if point.ttl().is_none())
+        );
+        assert!(parts.system.is_none());
+        assert_eq!(
+            parts.messages,
+            unified_to_converse_request(&request)
+                .expect("unmarked request")
+                .messages
+        );
+    }
+
+    #[test]
+    fn openai_uses_actual_supported_bedrock_model_not_public_alias() {
+        let request = request_from_value(
+            &json!({"model":"claude-fable-5", "input":"ask"}),
+            UnifiedSourceProtocol::Responses,
+        )
+        .expect("Responses request");
+        for model in [
+            "amazon.nova-pro",
+            "global.anthropic.claude-unknown",
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claude-fable-5",
+        ] {
+            let parts =
+                unified_to_model_converse_request(&request, model).expect("Converse request");
+            assert!(
+                matches!(parts.messages[0].content(), [ContentBlock::Text(_)]),
+                "{model}"
+            );
+        }
+        for model in [
+            "global.anthropic.claude-fable-5",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5",
+            "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+        ] {
+            let parts =
+                unified_to_model_converse_request(&request, model).expect("Converse request");
+            assert!(
+                matches!(
+                    parts.messages[0].content(),
+                    [ContentBlock::Text(_), ContentBlock::CachePoint(_)]
+                ),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_manual_checkpoint_is_not_supplemented() {
+        let request = request_from_value(&json!({
+            "model":"alias","messages":[
+                {"role":"system","content":"system"}, {"role":"user","content":[
+                    {"type":"text","text":"fixed","cache_control":{"type":"ephemeral","ttl":"1h"}},
+                    {"type":"text","text":"variable"}
+                ]}
+            ]
+        }), UnifiedSourceProtocol::ChatCompletions).expect("Chat request");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert!(matches!(
+            parts.system.as_deref(),
+            Some([SystemContentBlock::Text(_)])
+        ));
+        assert!(
+            matches!(parts.messages[0].content(), [ContentBlock::Text(a), ContentBlock::CachePoint(point), ContentBlock::Text(b)]
+            if a == "fixed" && point.ttl() == Some(&CacheTtl::OneHour) && b == "variable")
+        );
+    }
+
+    #[test]
+    fn responses_explicit_mode_does_not_enable_automatic_cache_or_drop_explicit_breakpoints() {
+        let explicit_mode = request_from_value(&json!({
+            "model":"alias","instructions":"system","input":"ask","prompt_cache_options":{"mode":"explicit"}
+        }), UnifiedSourceProtocol::Responses).expect("Responses request");
+        let parts =
+            unified_to_model_converse_request(&explicit_mode, SONNET).expect("Converse request");
+        assert!(matches!(
+            parts.system.as_deref(),
+            Some([SystemContentBlock::Text(_)])
+        ));
+        assert!(matches!(
+            parts.messages[0].content(),
+            [ContentBlock::Text(_)]
+        ));
+
+        let explicit_breakpoint = request_from_value(&json!({"model":"alias","input":[
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"ask","prompt_cache_breakpoint":{"mode":"explicit"}}]}
+        ]}), UnifiedSourceProtocol::Responses).expect("Responses request");
+        assert!(
+            unified_to_model_converse_request(&explicit_breakpoint, SONNET)
+                .expect_err("unsupported breakpoint")
+                .contains("prompt_cache_breakpoint")
+        );
+    }
+
+    #[test]
+    fn chat_rejects_openai_breakpoints_instead_of_silently_replacing_them() {
+        let mut raw = json!({"model":"alias","messages":[{"role":"user","content":[
+            {"type":"text","text":"ask","prompt_cache_breakpoint":{"mode":"explicit"}}
+        ]}]});
+        let request =
+            request_from_value(&raw, UnifiedSourceProtocol::ChatCompletions).expect("Chat request");
+        assert_eq!(
+            unified_to_model_converse_request(&request, SONNET)
+                .expect_err("unsupported breakpoint"),
+            UNSUPPORTED_OPENAI_CACHE_BREAKPOINT
+        );
+
+        let text = &mut raw["messages"][0]["content"][0];
+        text["prompt_cache_breakpoint"] = Value::Null;
+        text["cache_control"] = Value::Null;
+        let request = request_from_value(&raw, UnifiedSourceProtocol::ChatCompletions)
+            .expect("Chat request with null cache hints");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert!(matches!(
+            parts.messages[0].content(),
+            [ContentBlock::Text(_), ContentBlock::CachePoint(_)]
+        ));
+    }
+
+    #[test]
+    fn converse_rejects_untranslatable_explicit_ttl() {
+        let request = request_from_value(
+            &json!({
+                "model":"alias", "input":"ask", "prompt_cache_options":{"ttl":"30m"}
+            }),
+            UnifiedSourceProtocol::Responses,
+        )
+        .expect("Responses request");
+        assert!(
+            unified_to_model_converse_request(&request, SONNET)
+                .expect_err("cannot honor a 30-minute TTL")
+                .contains("prompt_cache_options.ttl")
+        );
+
+        let request = request_from_value(
+            &json!({"model":"alias","messages":[{"role":"user","content":[
+                {"type":"text","text":"ask","cache_control":{"type":"ephemeral","ttl":"30m"}}
+            ]}]}),
+            UnifiedSourceProtocol::ChatCompletions,
+        )
+        .expect("Chat request");
+        assert!(
+            unified_to_model_converse_request(&request, SONNET)
+                .expect_err("cannot shorten an explicit block TTL")
+                .contains("cache_control.ttl")
+        );
+    }
+
+    fn chat_request_with_tool_result(content: Value) -> Value {
+        json!({"model":"alias", "messages":[
+            {"role":"system","content":"system"},
+            {"role":"user","content":"ask"},
+            {"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_1","content":content}
+        ], "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]})
+    }
+
+    #[test]
+    fn chat_tool_result_tail_marker_becomes_one_explicit_checkpoint() {
+        let raw = chat_request_with_tool_result(json!([
+            {"type":"text","text":"first"},
+            {"type":"text","text":"last","cache_control":{"type":"ephemeral","ttl":"1h"}}
+        ]));
+        let request =
+            request_from_value(&raw, UnifiedSourceProtocol::ChatCompletions).expect("Chat request");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert!(matches!(
+            parts.system.as_deref(),
+            Some([SystemContentBlock::Text(_)])
+        ));
+        assert!(
+            matches!(parts.messages.last().expect("result message").content(),
+            [ContentBlock::ToolResult(result), ContentBlock::CachePoint(point)]
+                if matches!(result.content(), [ToolResultContentBlock::Text(first), ToolResultContentBlock::Text(last)] if first == "first" && last == "last")
+                    && point.ttl() == Some(&CacheTtl::OneHour))
+        );
+    }
+
+    #[test]
+    fn chat_tool_result_inner_marker_cannot_move_past_later_content() {
+        let raw = chat_request_with_tool_result(json!([
+            {"type":"text","text":"first","cache_control":{"type":"ephemeral"}},
+            {"type":"text","text":"last"}
+        ]));
+        let request =
+            request_from_value(&raw, UnifiedSourceProtocol::ChatCompletions).expect("Chat request");
+        assert!(
+            unified_to_model_converse_request(&request, SONNET)
+                .expect_err("Converse cannot cache a partial tool result")
+                .contains("last non-empty content block")
+        );
+    }
+
+    #[test]
+    fn messages_leading_system_markers_are_encoded_at_the_start_for_both_model_generations() {
+        let request = request_from_value(&json!({"model":"alias","system":"base","messages":[
+            {"role":"system","content":[{"type":"text","text":"extra","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+            {"role":"user","content":"ask"}
+        ]}), UnifiedSourceProtocol::Messages).expect("Messages request");
+        for model in [SONNET, "global.anthropic.claude-sonnet-4-6"] {
+            let parts =
+                unified_to_model_converse_request(&request, model).expect("Converse request");
+            assert!(
+                matches!(parts.system.as_deref(), Some([SystemContentBlock::Text(base), SystemContentBlock::Text(extra), SystemContentBlock::CachePoint(point)])
+                if base == "base" && extra == "extra" && point.ttl() == Some(&CacheTtl::OneHour))
+            );
+            assert_eq!(parts.messages.len(), 1);
+            assert_eq!(parts.messages[0].role(), &ConversationRole::User);
+        }
+    }
+
+    #[test]
+    fn messages_empty_user_placeholders_do_not_send_a_leading_system_turn_to_bedrock() {
+        for content in [
+            Value::Null,
+            json!([]),
+            json!(""),
+            json!([{"type":"text","text":""}]),
+            json!([{"type":"text","text":"","cache_control":null}]),
+            json!([{"type":"text","text":"","citations":null}]),
+            json!([{"type":"text","text":"","citations":[]}]),
+        ] {
+            let request = request_from_value(
+                &json!({"model":"alias","messages":[
+                    {"role":"user","content":content},
+                    {"role":"system","content":"policy"},
+                    {"role":"user","content":"ask"}
+                ]}),
+                UnifiedSourceProtocol::Messages,
+            )
+            .expect("Messages request");
+            for model in [SONNET, "global.anthropic.claude-sonnet-4-6"] {
+                let parts =
+                    unified_to_model_converse_request(&request, model).expect("Converse request");
+                assert!(
+                    matches!(parts.system.as_deref(), Some([SystemContentBlock::Text(text)]) if text == "policy")
+                );
+                let [first] = parts.messages.as_slice() else {
+                    panic!("an empty user placeholder must not become a Converse history entry");
+                };
+                assert_eq!(first.role(), &ConversationRole::User);
+                assert!(matches!(first.content(), [ContentBlock::Text(text)] if text == "ask"));
+            }
+        }
+    }
+
+    #[test]
+    fn messages_explicit_cache_markers_remain_in_place_in_history() {
+        let request = request_from_value(&json!({"model":"alias","system":"base policy","messages":[
+            {"role":"user","content":"start"},
+            {"role":"system","content":[{"type":"text","text":"context","cache_control":{"type":"ephemeral"}}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"opaque"},{"type":"text","text":"ready"}]},
+            {"role":"user","content":"continue"}
+        ]}), UnifiedSourceProtocol::Messages).expect("Messages request");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert!(
+            matches!(parts.system.as_deref(), Some([SystemContentBlock::Text(text)]) if text == "base policy")
+        );
+        assert_eq!(
+            parts
+                .messages
+                .iter()
+                .map(|message| message.role())
+                .collect::<Vec<_>>(),
+            [
+                &ConversationRole::User,
+                &ConversationRole::from("system"),
+                &ConversationRole::Assistant,
+                &ConversationRole::User
+            ]
+        );
+        assert!(
+            matches!(parts.messages[1].content(), [ContentBlock::Text(text), ContentBlock::CachePoint(_)] if text == "context")
+        );
+        assert!(
+            matches!(parts.messages[2].content(), [ContentBlock::ReasoningContent(ReasoningContentBlock::ReasoningText(thought)), ContentBlock::Text(_)]
+            if thought.text.is_empty() && thought.signature.as_deref() == Some("opaque"))
+        );
+        assert!(matches!(
+            parts.messages[3].content(),
+            [ContentBlock::Text(_)]
+        ));
+        assert!(
+            unified_to_model_converse_request(&request, "global.anthropic.claude-sonnet-4-6")
+                .expect_err("older model does not support system history")
+                .contains("Unexpected role \"system\"")
+        );
+    }
+
+    #[test]
+    fn messages_only_uses_top_level_cache_when_requested_and_supported() {
+        let mut raw =
+            json!({"model":"alias","system":"system","messages":[{"role":"user","content":"ask"}]});
+        let request =
+            request_from_value(&raw, UnifiedSourceProtocol::Messages).expect("Messages request");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert!(parts.additional_model_request_fields.is_none());
+        assert!(matches!(
+            parts.system.as_deref(),
+            Some([SystemContentBlock::Text(_)])
+        ));
+        assert!(matches!(
+            parts.messages[0].content(),
+            [ContentBlock::Text(_)]
+        ));
+
+        let control = json!({"type":"ephemeral","ttl":"1h"});
+        raw["cache_control"] = control.clone();
+        let request = request_from_value(&raw, UnifiedSourceProtocol::Messages)
+            .expect("Messages request with auto-cache");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert_eq!(
+            document_to_json_value(
+                parts
+                    .additional_model_request_fields
+                    .as_ref()
+                    .expect("Claude fields")
+            ),
+            json!({"cache_control":control})
+        );
+        assert!(
+            unified_to_model_converse_request(&request, "global.anthropic.claude-fable-5")
+                .expect_err("explicit-checkpoint-only model")
+                .contains("top-level cache_control")
+        );
+    }
+
+    #[test]
+    fn messages_delegates_explicit_cache_and_history_validation_for_opaque_inference_targets() {
+        let control = json!({"type":"ephemeral","ttl":"1h"});
+        let request = request_from_value(
+            &json!({"model":"alias", "cache_control":control,
+                "messages":[{"role":"user","content":"ask"},{"role":"system","content":"update"}]
+            }),
+            UnifiedSourceProtocol::Messages,
+        )
+        .expect("Messages request");
+        for model in [
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/opaque123",
+            "opaque123",
+        ] {
+            let parts = unified_to_model_converse_request(&request, model)
+                .expect("explicit caller controls reach the upstream");
+            assert_eq!(
+                document_to_json_value(
+                    parts
+                        .additional_model_request_fields
+                        .as_ref()
+                        .expect("cache control")
+                ),
+                json!({"cache_control":control})
+            );
+            assert_eq!(parts.messages[1].role().as_str(), "system");
+        }
+        assert!(
+            unified_to_model_converse_request(&request, "amazon.nova-pro")
+                .expect_err("a known non-Claude model cannot use native cache_control")
+                .contains("top-level cache_control")
         );
     }
 

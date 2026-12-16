@@ -5,7 +5,7 @@ pub mod mapper;
 pub use mapper::{BedrockConverseRequest, ir_to_converse_request};
 use mapper::{
     ConverseRequestParts, ConverseStreamState, converse_output_to_unified,
-    unified_to_converse_request,
+    unified_to_model_converse_request,
 };
 
 use std::pin::Pin;
@@ -77,12 +77,8 @@ impl BedrockConverseProvider {
             self.profile.adapt_bedrock_request(request, binding)?;
         }
 
-        let mut bedrock_request =
-            unified_to_converse_request(request).map_err(Self::invalid_request)?;
-        bedrock_request.additional_model_request_fields =
-            mapper::additional_model_request_fields(request, &self.bedrock_model)
-                .map_err(Self::invalid_request)?;
-        Ok(bedrock_request)
+        unified_to_model_converse_request(request, &self.bedrock_model)
+            .map_err(Self::invalid_request)
     }
 
     async fn client(&self) -> Result<&aws_sdk_bedrockruntime::Client, ProviderError> {

@@ -27,7 +27,8 @@ use crate::provider::{
 };
 use crate::provider::{
     UnifiedContentPart, UnifiedContentPartKind, UnifiedInputItemKind, UnifiedMediaSource,
-    UnifiedRequest, UnifiedRole, UnifiedToolChoice, UnifiedToolKind, UnifiedToolOutput,
+    UnifiedRequest, UnifiedRole, UnifiedSourceProtocol, UnifiedToolChoice, UnifiedToolKind,
+    UnifiedToolOutput,
 };
 use crate::usage_handler::EndpointUsage;
 use crate::usage_types::GenerateContentUsage;
@@ -99,6 +100,26 @@ pub(crate) async fn build_unified_vertex_request(
             param: None,
         },
     };
+    // Messages normalizes leading system text into instructions. Moving a native
+    // history turn to Vertex's global systemInstruction would change its scope.
+    if request.source_protocol == Some(UnifiedSourceProtocol::Messages)
+        && request.input.iter().any(|item| {
+            matches!(
+                item.kind,
+                UnifiedInputItemKind::Message {
+                    role: UnifiedRole::System,
+                    ..
+                }
+            ) && item
+                .message
+                .as_ref()
+                .is_some_and(|message| message.role == UnifiedRole::System)
+        })
+    {
+        return Err(invalid(
+            "Google Vertex does not support mid-conversation system messages from Messages",
+        ));
+    }
     let thinking_config = map_vertex_thinking_config(request)?;
     let mut contents: Vec<VertexContent> = Vec::new();
     let mut system_parts = Vec::new();
@@ -1532,6 +1553,104 @@ fn new_response_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{messages, request_from_value};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn unified_vertex_rejects_messages_history_system_instead_of_hoisting_it() {
+        let request = messages::parse_request(
+            br#"{
+                "model": "gemini-3.8-flash",
+                "max_tokens": 1024,
+                "messages": [
+                    {"role": "user", "content": "Start"},
+                    {"role": "system", "content": [{"type": "text", "text": "Context for this turn"}]},
+                    {"role": "assistant", "content": "Ready"},
+                    {"role": "user", "content": "Continue"}
+                ]
+            }"#,
+        )
+        .expect("native Messages accepts the history system turn");
+        let signatures = Arc::new(Mutex::new(ThoughtSignatureStore::new(16)));
+        let error = build_unified_vertex_request(&request, &reqwest::Client::new(), &signatures)
+            .await
+            .expect_err("a history system turn cannot become a global Vertex instruction");
+
+        let ProviderError::Public { status, error } = error else {
+            panic!("expected a public conversion error, got {error:?}");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.r#type, "invalid_request_error");
+        assert_eq!(error.code.as_deref(), Some("unsupported_conversion"));
+        assert!(error.message.contains("mid-conversation system messages"));
+    }
+
+    #[tokio::test]
+    async fn unified_vertex_keeps_top_level_and_normalized_leading_messages_system() {
+        let request = messages::parse_request(
+            br#"{
+                "model": "gemini-3.8-flash",
+                "max_tokens": 1024,
+                "system": [{"type": "text", "text": "Base policy"}],
+                "messages": [
+                    {"role": "system", "content": "Leading instruction"},
+                    {"role": "system", "content": [{"type": "text", "text": "Leading text block"}]},
+                    {"role": "user", "content": "Start"}
+                ]
+            }"#,
+        )
+        .expect("native Messages request with global instructions");
+        let signatures = Arc::new(Mutex::new(ThoughtSignatureStore::new(16)));
+        let body = build_unified_vertex_request(&request, &reqwest::Client::new(), &signatures)
+            .await
+            .expect("global instructions can become a Vertex system instruction");
+        let body = serde_json::to_value(body).expect("Vertex request JSON");
+
+        assert_eq!(
+            body["systemInstruction"],
+            json!({"parts": [
+                {"text": "Base policy"},
+                {"text": "Leading instruction"},
+                {"text": "Leading text block"}
+            ]})
+        );
+        assert_eq!(
+            body["contents"],
+            json!([{"role": "user", "parts": [{"text": "Start"}]}])
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_vertex_still_hoists_chat_and_responses_system_messages() {
+        for (protocol, request_key) in [
+            (UnifiedSourceProtocol::ChatCompletions, "messages"),
+            (UnifiedSourceProtocol::Responses, "input"),
+        ] {
+            let request = request_from_value(
+                &json!({
+                    "model": "gemini-3.8-flash",
+                    (request_key): [
+                        {"role": "user", "content": "Start"},
+                        {"role": "system", "content": "System instruction"},
+                        {"role": "user", "content": "Continue"}
+                    ]
+                }),
+                protocol,
+            )
+            .expect("request");
+            let signatures = Arc::new(Mutex::new(ThoughtSignatureStore::new(16)));
+            let body = build_unified_vertex_request(&request, &reqwest::Client::new(), &signatures)
+                .await
+                .expect("unchanged Chat/Responses conversion");
+            let body = serde_json::to_value(body).expect("Vertex request JSON");
+
+            assert_eq!(
+                body["systemInstruction"],
+                json!({"parts": [{"text": "System instruction"}]}),
+                "{protocol:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn unified_vertex_merges_parallel_tool_results_across_message_boundaries() {

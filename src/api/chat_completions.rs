@@ -13,7 +13,7 @@ use crate::provider::{
     UnifiedMessageBoundary, UnifiedRequestOptions, UnifiedResponseStatus, UnifiedRole,
     UnifiedSourceProtocol, UnifiedTool, UnifiedToolChoice, UnifiedToolKind, UnifiedToolOutput,
     merge_extensions, output_from_input, parse_role, response_envelope, role_name,
-    source_extensions, value_string,
+    source_extensions, unsupported_messages_system_control, value_string,
 };
 use crate::provider::{UnifiedRequest, UnifiedResponse};
 use crate::usage_handler::EndpointUsage;
@@ -160,6 +160,7 @@ pub fn content_value(part: &UnifiedContentPart) -> Result<Value, String> {
 pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
     let mut request = UnifiedRequest {
         model: value_string(value, "model").unwrap_or_default(),
+        source_protocol: Some(PROTOCOL),
         ..Default::default()
     };
     let mut tool_turn = None;
@@ -361,6 +362,9 @@ pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
 }
 
 pub fn request_to_value(request: &UnifiedRequest) -> Result<Value, String> {
+    if let Some(control) = unsupported_messages_system_control(request) {
+        return Err(format!("{control} has no Chat Completions representation"));
+    }
     if request.context.previous_response_id.is_some() || request.context.conversation_id.is_some() {
         return Err("server-managed history references require Responses upstream".into());
     }

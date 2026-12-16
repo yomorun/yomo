@@ -17,7 +17,7 @@ use crate::provider::{
     UnifiedMessageBoundary, UnifiedOutputItem, UnifiedResponseError, UnifiedRole, UnifiedTool,
     UnifiedToolChoice, UnifiedToolKind, UnifiedToolOutput, input_item_with_boundary,
     merge_extensions, output_from_input, parse_role, response_envelope, role_name,
-    source_extensions, value_string,
+    source_extensions, unsupported_messages_system_control, value_string,
 };
 use crate::provider::{
     UnifiedContentDelta, UnifiedEventKind, UnifiedItemDelta, UnifiedOutputItemKind, UnifiedRequest,
@@ -386,6 +386,7 @@ fn assign_input_turns(items: &[Value]) -> Vec<InputTurn> {
 pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
     let mut request = UnifiedRequest {
         model: value_string(value, "model").unwrap_or_default(),
+        source_protocol: Some(PROTOCOL),
         ..Default::default()
     };
     if let Some(instructions) = value.get("instructions").filter(|value| !value.is_null()) {
@@ -651,6 +652,9 @@ fn prune_empty_message_items(items: &mut Vec<Value>) {
 }
 
 pub fn request_to_value(request: &UnifiedRequest) -> Result<Value, String> {
+    if let Some(control) = unsupported_messages_system_control(request) {
+        return Err(format!("{control} has no Responses representation"));
+    }
     let mut value = json!({"model":request.model,"input":request.input.iter().map(item_value).collect::<Result<Vec<_>,_>>()?});
     if let Some(instructions) = &request.instructions {
         let mut texts = Vec::new();

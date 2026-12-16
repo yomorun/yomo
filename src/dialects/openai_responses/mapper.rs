@@ -58,6 +58,24 @@ mod tests {
     }
 
     #[test]
+    fn unbound_responses_reports_unsupported_messages_system_control_as_bad_request() {
+        let request = crate::api::request_from_value(
+            &json!({"model":"claude", "messages":[
+                {"role":"user","content":"ask"},
+                {"role":"system","content":"temporary","clear_at":"next_user_message"}
+            ]}),
+            UnifiedSourceProtocol::Messages,
+        )
+        .expect("Messages request");
+        let error = ir_to_responses_request(&request, "gpt-5.3-codex")
+            .expect_err("unsupported system control");
+        assert!(
+            matches!(error, ProviderError::Public { status: StatusCode::BAD_REQUEST, error }
+            if error.code.as_deref() == Some("unsupported_conversion") && error.message.contains("clear_at"))
+        );
+    }
+
+    #[test]
     fn unbound_responses_error_keeps_upstream_diagnostics() {
         let body =
             br#"{"error":{"message":"bad request","code":"invalid_parameter","param":"input"}}"#;
@@ -193,8 +211,18 @@ pub fn ir_to_responses_request(
     request: &UnifiedRequest,
     model: &str,
 ) -> Result<ResponsesRequest, ProviderError> {
-    let mut body = request_to_value(request, UnifiedSourceProtocol::Responses)
-        .map_err(ProviderError::internal)?;
+    let mut body =
+        request_to_value(request, UnifiedSourceProtocol::Responses).map_err(|message| {
+            ProviderError::Public {
+                status: StatusCode::BAD_REQUEST,
+                error: ErrorDetail {
+                    message,
+                    r#type: "invalid_request_error".into(),
+                    code: Some("unsupported_conversion".into()),
+                    param: None,
+                },
+            }
+        })?;
     if body["reasoning"]["effort"].is_number() {
         return Err(ProviderError::Public {
             status: StatusCode::BAD_REQUEST,

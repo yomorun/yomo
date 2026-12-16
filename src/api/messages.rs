@@ -14,9 +14,10 @@ use crate::provider::{FinishReason, UnifiedEvent, UnifiedResponse};
 use crate::provider::{
     UnifiedCacheControl, UnifiedCandidate, UnifiedContentPart, UnifiedDocumentSource,
     UnifiedInputItem, UnifiedInputItemKind, UnifiedMediaSource, UnifiedMessageBoundary,
-    UnifiedOutputItem, UnifiedResponseStatus, UnifiedRole, UnifiedSourceProtocol, UnifiedTool,
-    UnifiedToolChoice, UnifiedToolKind, UnifiedToolOutput, input_item, merge_extensions,
-    output_from_input, parse_role, response_envelope, source_extensions, value_string,
+    UnifiedOutputItem, UnifiedResponseStatus, UnifiedRole, UnifiedSourceExtensions,
+    UnifiedSourceProtocol, UnifiedTool, UnifiedToolChoice, UnifiedToolKind, UnifiedToolOutput,
+    input_item, merge_extensions, output_from_input, parse_role, response_envelope, role_name,
+    source_extensions, value_string,
 };
 use crate::provider::{
     UnifiedContentDelta, UnifiedContentPartKind, UnifiedEnding, UnifiedEventKind, UnifiedItemDelta,
@@ -302,18 +303,99 @@ fn parse_block(block: &Value, role: UnifiedRole, index: usize) -> Result<Unified
     ))
 }
 
+fn leading_system_content(
+    message: &Value,
+    index: usize,
+) -> Result<Vec<UnifiedContentPart>, String> {
+    if let Some(fields) = message.as_object()
+        && let Some(field) = fields
+            .keys()
+            .find(|key| !matches!(key.as_str(), "role" | "content"))
+    {
+        return Err(format!(
+            "messages[{index}]: leading system message field `{field}` cannot be moved to top-level system"
+        ));
+    }
+
+    let content = &message["content"];
+    if !content.is_string()
+        && !content.as_array().is_some_and(|blocks| {
+            blocks.iter().all(|block| {
+                block["type"].as_str() == Some("text")
+                    && block["text"].is_string()
+                    && block.as_object().is_some_and(|fields| {
+                        fields.keys().all(|key| {
+                            matches!(
+                                key.as_str(),
+                                "type" | "text" | "cache_control" | "citations"
+                            )
+                        })
+                    })
+            })
+        })
+    {
+        return Err(format!(
+            "messages[{index}]: leading system message requires text or text blocks with only top-level system fields (type, text, cache_control, citations)"
+        ));
+    }
+    parse_content(content)
+}
+
+fn history_system_extensions(message: &Value) -> Option<UnifiedSourceExtensions> {
+    let extensions = UnifiedSourceExtensions {
+        protocol: PROTOCOL,
+        fields: ["clear_at", "cache_control", "output_config"]
+            .into_iter()
+            .filter_map(|key| {
+                message
+                    .get(key)
+                    .cloned()
+                    .map(|value| (key.to_owned(), value))
+            })
+            .collect(),
+    };
+    (!extensions.fields.is_empty()).then_some(extensions)
+}
+
+fn is_empty_placeholder(message: &Value) -> bool {
+    if !message.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "role" | "content"))
+    }) {
+        return false;
+    }
+    let Some(content) = message.get("content") else {
+        return false;
+    };
+    content.is_null()
+        || content.as_str() == Some("")
+        || content.as_array().is_some_and(|blocks| {
+            blocks.iter().all(|block| {
+                // Only known no-op fields can be discarded with the empty text.
+                block.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(key, value)| match key.as_str() {
+                        "type" | "text" => true,
+                        "cache_control" => value.is_null(),
+                        "citations" => {
+                            value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+                        }
+                        _ => false,
+                    })
+                }) && block["type"].as_str() == Some("text")
+                    && block["text"].as_str() == Some("")
+            })
+        })
+}
+
 pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
     let mut request = UnifiedRequest {
         model: value_string(value, "model").unwrap_or_default(),
+        source_protocol: Some(PROTOCOL),
         ..Default::default()
     };
-    if let Some(system) = value.get("system") {
-        request.instructions = Some(vec![UnifiedInputItem::new(UnifiedInputItemKind::Message {
-            role: UnifiedRole::System,
-            content: parse_content(system)?,
-            phase: None,
-        })]);
-    }
+    let mut system = value.get("system").map(parse_content).transpose()?;
+    let mut at_start = true;
     for (index, message) in value["messages"]
         .as_array()
         .ok_or("messages is required")?
@@ -321,21 +403,27 @@ pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
         .enumerate()
     {
         let role = parse_role(message["role"].as_str().ok_or("message requires role")?)?;
-        if role == UnifiedRole::System {
-            request
-                .instructions
+        if !matches!(
+            role,
+            UnifiedRole::System | UnifiedRole::User | UnifiedRole::Assistant
+        ) {
+            return Err("Messages roles must be system, user or assistant".into());
+        }
+        // Legacy clients use leading system messages as global instructions.
+        // Once conversation starts, moving a system message would change its scope.
+        if at_start && role == UnifiedRole::System {
+            system
                 .get_or_insert_with(Vec::new)
-                .push(UnifiedInputItem::new(UnifiedInputItemKind::Message {
-                    role: UnifiedRole::System,
-                    content: parse_content(&message["content"])?,
-                    phase: None,
-                }));
+                .extend(leading_system_content(message, index)?);
             continue;
         }
-        if !matches!(role, UnifiedRole::User | UnifiedRole::Assistant) {
-            return Err("Messages roles must be user or assistant".into());
+        if at_start && is_empty_placeholder(message) {
+            continue;
         }
-        if let Some(blocks) = message["content"].as_array() {
+        at_start = false;
+
+        let content = &message["content"];
+        if let Some(blocks) = content.as_array().filter(|_| role != UnifiedRole::System) {
             for (position, block) in blocks.iter().enumerate() {
                 let mut item = parse_block(block, role, request.input.len())?;
                 item.message = Some(UnifiedMessageBoundary {
@@ -348,7 +436,7 @@ pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
         } else {
             let mut item = UnifiedInputItem::new(UnifiedInputItemKind::Message {
                 role,
-                content: parse_content(&message["content"])?,
+                content: parse_content(content)?,
                 phase: None,
             });
             item.message = Some(UnifiedMessageBoundary {
@@ -356,9 +444,19 @@ pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
                 role,
                 block_index: None,
             });
+            if role == UnifiedRole::System {
+                item.source_extensions = history_system_extensions(message);
+            }
             request.input.push(item);
         }
     }
+    request.instructions = system.map(|content| {
+        vec![UnifiedInputItem::new(UnifiedInputItemKind::Message {
+            role: UnifiedRole::System,
+            content,
+            phase: None,
+        })]
+    });
     request.tools = value["tools"].as_array().map(|tools| {
         tools
             .iter()
@@ -463,12 +561,14 @@ pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
 
 fn item_value(item: &UnifiedInputItem) -> Result<Value, String> {
     let mut value = match &item.kind {
-        UnifiedInputItemKind::Message { content, .. } => json!(
-            content
-                .iter()
-                .map(content_value)
-                .collect::<Result<Vec<_>, _>>()?
-        ),
+        UnifiedInputItemKind::Message { content, .. } => {
+            return Ok(json!(
+                content
+                    .iter()
+                    .map(content_value)
+                    .collect::<Result<Vec<_>, _>>()?
+            ));
+        }
         UnifiedInputItemKind::FunctionCall {
             call_id,
             name,
@@ -530,12 +630,32 @@ pub fn request_to_value(request: &UnifiedRequest) -> Result<Value, String> {
     let mut messages = Vec::<Value>::new();
     let mut owners = Vec::<Option<String>>::new();
     let mut system = vec![];
-    for item in request.instructions.iter().flatten().chain(&request.input) {
+    let items = request
+        .instructions
+        .iter()
+        .flatten()
+        .map(|item| (item, false))
+        .chain(request.input.iter().map(|item| (item, true)));
+    for (item, in_history) in items {
+        let native_history_system = in_history
+            && request.source_protocol == Some(PROTOCOL)
+            && matches!(
+                item.kind,
+                UnifiedInputItemKind::Message {
+                    role: UnifiedRole::System,
+                    ..
+                }
+            )
+            && item
+                .message
+                .as_ref()
+                .is_some_and(|message| message.role == UnifiedRole::System);
         if let UnifiedInputItemKind::Message {
             role: UnifiedRole::System | UnifiedRole::Developer,
             content,
             ..
         } = &item.kind
+            && !native_history_system
         {
             system.extend(
                 content
@@ -570,7 +690,11 @@ pub fn request_to_value(request: &UnifiedRequest) -> Result<Value, String> {
                 .ok_or("blocks")?
                 .extend(blocks);
         } else {
-            messages.push(json!({"role":crate::provider::role_name(role),"content":blocks}));
+            let mut message = json!({"role":role_name(role),"content":blocks});
+            if native_history_system {
+                merge_extensions(&mut message, item.source_extensions.as_ref(), PROTOCOL);
+            }
+            messages.push(message);
             owners.push(owner);
         }
     }
@@ -1207,91 +1331,403 @@ pub fn tool_calls_to_anthropic_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{chat_completions, responses};
 
     #[test]
-    fn parse_request_moves_system_role_messages_into_instructions() {
-        let request = request_from_value(&json!({
-            "model":"claude-haiku-5-5",
-            "system":"base policy",
-            "messages":[
-                {"role":"system","content":[{"type":"text","text":"session context"}]},
-                {"role":"user","content":"do the task"}
-            ]
-        }))
-        .expect("system role message should be accepted as instruction");
+    fn parse_request_combines_leading_system_with_top_level_system_in_order() {
+        let request = parse_request(
+            br#"{
+                "model":"claude-opus-4-8",
+                "max_tokens":1024,
+                "system":[{"type":"text","text":"base policy","cache_control":{"type":"ephemeral"}}],
+                "messages":[
+                    {"role":"system","content":"first instruction"},
+                    {"role":"system","content":[
+                        {"type":"text","text":"second instruction","cache_control":{"type":"ephemeral","ttl":"1h"}},
+                        {"type":"text","text":"third instruction"}
+                    ]},
+                    {"role":"user","content":"start"}
+                ]
+            }"#,
+        )
+        .expect("request");
 
-        let instructions = request.instructions.as_ref().expect("instructions");
-        assert_eq!(instructions.len(), 2);
-        assert!(instructions.iter().all(|item| matches!(
-            &item.kind,
+        let [instruction] = request.instructions.as_deref().expect("instructions") else {
+            panic!("all global instruction blocks should belong to a single item");
+        };
+        assert!(instruction.message.is_none());
+        assert!(matches!(
+            instruction.kind,
             UnifiedInputItemKind::Message {
                 role: UnifiedRole::System,
                 ..
             }
-        )));
+        ));
         assert_eq!(request.input.len(), 1);
+        assert_eq!(
+            request_to_value(&request).expect("native"),
+            json!({
+                "model":"claude-opus-4-8",
+                "max_tokens":1024,
+                "system":[
+                    {"type":"text","text":"base policy","cache_control":{"type":"ephemeral"}},
+                    {"type":"text","text":"first instruction"},
+                    {"type":"text","text":"second instruction","cache_control":{"type":"ephemeral","ttl":"1h"}},
+                    {"type":"text","text":"third instruction"}
+                ],
+                "messages":[{"role":"user","content":[{"type":"text","text":"start"}]}]
+            })
+        );
+    }
+
+    #[test]
+    fn parse_request_hoists_system_past_empty_placeholders() {
+        for (role, placeholder) in [
+            ("user", json!([])),
+            ("user", json!("")),
+            (
+                "user",
+                json!([{"type":"text","text":""},{"type":"text","text":""}]),
+            ),
+            ("assistant", json!("")),
+            (
+                "user",
+                json!([{"type":"text","text":"","cache_control":null}]),
+            ),
+            ("user", json!([{"type":"text","text":"","citations":null}])),
+            (
+                "user",
+                json!([{"type":"text","text":"","citations":[],"cache_control":null}]),
+            ),
+        ] {
+            let raw = json!({
+                "model":"claude-opus-4-8",
+                "max_tokens":1024,
+                "messages":[
+                    {"role":role,"content":placeholder},
+                    {"role":"system","content":"global policy"},
+                    {"role":"user","content":"start"}
+                ]
+            });
+            let request = parse_request(raw.to_string().as_bytes()).expect("request");
+
+            assert_eq!(
+                request_to_value(&request).expect("native"),
+                json!({
+                    "model":"claude-opus-4-8",
+                    "max_tokens":1024,
+                    "system":[{"type":"text","text":"global policy"}],
+                    "messages":[{"role":"user","content":[{"type":"text","text":"start"}]}]
+                }),
+                "input: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn null_content_is_only_an_empty_placeholder_in_the_value_parser() {
+        let raw = json!({
+            "model":"claude-opus-4-8", "max_tokens":1024,
+            "messages":[
+                {"role":"user","content":null},
+                {"role":"system","content":"policy"},
+                {"role":"user","content":"ask"}
+            ]
+        });
+        let request = request_from_value(&raw).expect("JSON value request");
+        let native = request_to_value(&request).expect("native request");
+        assert_eq!(native["system"], json!([{"type":"text","text":"policy"}]));
+        assert_eq!(
+            native["messages"],
+            json!([{"role":"user","content":[{"type":"text","text":"ask"}]}])
+        );
+        assert!(parse_request(raw.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn request_does_not_hoist_system_past_empty_text_with_message_level_fields() {
+        let expected = json!({
+            "model":"claude-opus-4-8",
+            "max_tokens":1024,
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":""}]},
+                {"role":"system","content":[{"type":"text","text":"turn-specific context"}]},
+                {"role":"user","content":[{"type":"text","text":"start"}]}
+            ]
+        });
+        let mut raw = expected.clone();
+        raw["messages"][0]["custom_marker"] = json!(true);
+        let request = parse_request(raw.to_string().as_bytes()).expect("request");
+
+        // Non-system message-level fields are not forwarded, but the turn is not inert.
+        assert_eq!(request_to_value(&request).expect("native"), expected);
+    }
+
+    #[test]
+    fn request_roundtrip_keeps_system_after_meaningful_blocks_in_history() {
+        for (role, content) in [
+            ("user", json!([{"type":"text","text":"start"}])),
+            (
+                "user",
+                json!([
+                    {"type":"text","text":""},
+                    {"type":"image","source":{"type":"url","url":"https://example.com/image.png"}}
+                ]),
+            ),
+            (
+                "assistant",
+                json!([{"type":"tool_use","id":"call","name":"lookup","input":{}}]),
+            ),
+            (
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"call","content":[]}]),
+            ),
+            (
+                "user",
+                json!([{"type":"text","text":"","cache_control":{"type":"ephemeral"}}]),
+            ),
+            (
+                "user",
+                json!([{"type":"text","text":"","citations":[{
+                    "type":"char_location","cited_text":"source","document_index":0,
+                    "document_title":"Example","start_char_index":0,"end_char_index":6
+                }]}]),
+            ),
+            (
+                "user",
+                json!([{"type":"text","text":"","custom_marker":true}]),
+            ),
+        ] {
+            let raw = json!({
+                "model":"claude-opus-4-8",
+                "max_tokens":1024,
+                "messages":[
+                    {"role":role,"content":content},
+                    {"role":"system","content":[{"type":"text","text":"turn-specific context"}]},
+                    {"role":"user","content":[{"type":"text","text":"continue"}]}
+                ]
+            });
+            let request = parse_request(raw.to_string().as_bytes()).expect("request");
+
+            assert_eq!(request_to_value(&request).expect("native"), raw);
+        }
+    }
+
+    #[test]
+    fn request_to_value_keeps_later_system_after_hoisting_leading_system() {
+        let request = request_from_value(&json!({
+            "model":"claude-opus-4-8",
+            "max_tokens":1024,
+            "messages":[
+                {"role":"system","content":"global policy"},
+                {"role":"user","content":[{"type":"text","text":"start"}]},
+                {"role":"system","content":[{"type":"text","text":"turn-specific context"}]},
+                {"role":"assistant","content":[{"type":"text","text":"ready"}]},
+                {"role":"user","content":[{"type":"text","text":"continue"}]}
+            ]
+        }))
+        .expect("request");
+
+        assert_eq!(
+            request_to_value(&request).expect("native"),
+            json!({
+                "model":"claude-opus-4-8",
+                "max_tokens":1024,
+                "system":[{"type":"text","text":"global policy"}],
+                "messages":[
+                    {"role":"user","content":[{"type":"text","text":"start"}]},
+                    {"role":"system","content":[{"type":"text","text":"turn-specific context"}]},
+                    {"role":"assistant","content":[{"type":"text","text":"ready"}]},
+                    {"role":"user","content":[{"type":"text","text":"continue"}]}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn parse_request_rejects_leading_system_with_non_text_content() {
+        let error = parse_request(
+            br#"{
+                "model":"claude-opus-4-8",
+                "max_tokens":1024,
+                "messages":[
+                    {"role":"system","content":"global policy"},
+                    {"role":"system","content":[
+                        {"type":"text","text":"context"},
+                        {"type":"image","source":{"type":"url","url":"https://example.com/image.png"}}
+                    ]},
+                    {"role":"user","content":"start"}
+                ]
+            }"#,
+        )
+        .expect_err("non-text blocks cannot become top-level system content");
+        assert!(
+            error
+                .message
+                .contains("messages[1]: leading system message requires text")
+        );
+    }
+
+    #[test]
+    fn parse_request_rejects_message_level_directives_on_leading_system() {
+        for (directive, config) in [
+            ("clear_at", json!("next_user_message")),
+            ("cache_control", json!({"type":"ephemeral"})),
+            ("output_config", json!({"effort":"medium"})),
+        ] {
+            let mut raw = json!({
+                "model":"claude-opus-4-8",
+                "max_tokens":1024,
+                "messages":[
+                    {"role":"system","content":"global policy"},
+                    {"role":"user","content":"start"}
+                ]
+            });
+            raw["messages"][0][directive] = config;
+            let error = parse_request(raw.to_string().as_bytes())
+                .expect_err("directive cannot become a top-level system field");
+            assert_eq!(
+                error.message,
+                format!(
+                    "messages[0]: leading system message field `{directive}` cannot be moved to top-level system"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn parse_request_keeps_history_system_separate_from_top_level_instructions() {
+        let request = request_from_value(&json!({
+            "model":"claude-haiku-5-5",
+            "system":"base policy",
+            "messages":[
+                {"role":"user","content":"start"},
+                {"role":"system","content":[{"type":"text","text":"session context"}]},
+                {"role":"user","content":"do the task"}
+            ]
+        }))
+        .expect("system role message should be accepted in history");
+
+        assert_eq!(request.source_protocol, Some(PROTOCOL));
+        let [instruction] = request.instructions.as_deref().expect("instructions") else {
+            panic!("expected only the top-level system instruction");
+        };
+        assert!(instruction.message.is_none());
         assert!(matches!(
-            &request.input[0].kind,
+            &instruction.kind,
+            UnifiedInputItemKind::Message { role: UnifiedRole::System, content, .. }
+                if matches!(&content[0].kind, UnifiedContentPartKind::Text { text, .. } if text == "base policy")
+        ));
+        let [_, history_system, _] = request.input.as_slice() else {
+            panic!("expected history system between two user turns");
+        };
+        assert_eq!(
+            history_system.message.as_ref(),
+            Some(&UnifiedMessageBoundary {
+                message_id: "message-1".into(),
+                role: UnifiedRole::System,
+                block_index: None,
+            })
+        );
+        assert!(matches!(
+            &history_system.kind,
             UnifiedInputItemKind::Message {
-                role: UnifiedRole::User,
+                role: UnifiedRole::System,
+                content,
                 ..
-            }
+            } if matches!(&content[0].kind, UnifiedContentPartKind::Text { text, .. } if text == "session context")
         ));
     }
 
     #[test]
-    fn message_level_output_config_is_not_retained() {
+    fn request_roundtrip_retains_history_system_controls_at_message_scope() {
         let raw = json!({
             "model":"claude-fable-5-2",
             "max_tokens":1024,
             "messages":[
+                {"role":"user","content":[{"type":"text","text":"hello"}]},
                 {
                     "role":"system",
                     "content":[{"type":"text","text":"# Environment"}],
+                    "clear_at":"next_user_message",
+                    "cache_control":{"type":"ephemeral","ttl":"1h"},
                     "output_config":{"effort":"medium"}
                 },
-                {
-                    "role":"user",
-                    "content":"hello",
-                    "output_config":{"effort":"medium"}
-                }
+                {"role":"assistant","content":[{"type":"text","text":"ready"}]},
+                {"role":"user","content":[{"type":"text","text":"continue"}]}
             ],
             "output_config":{"effort":"high"}
         });
-        let request = request_from_value(&raw).expect("request");
+        let request = parse_request(raw.to_string().as_bytes()).expect("request");
+        let extensions = request.input[1]
+            .source_extensions
+            .as_ref()
+            .expect("history system message controls");
+        assert_eq!(extensions.protocol, PROTOCOL);
+        assert_eq!(
+            json!(extensions.fields),
+            json!({
+                "clear_at":"next_user_message",
+                "cache_control":{"type":"ephemeral","ttl":"1h"},
+                "output_config":{"effort":"medium"}
+            })
+        );
+        assert_eq!(request_to_value(&request).expect("native"), raw);
+    }
+
+    #[test]
+    fn request_roundtrip_keeps_directive_only_history_system_with_empty_content() {
+        let raw = json!({
+            "model":"claude-fable-5-2",
+            "max_tokens":1024,
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"hello"}]},
+                {
+                    "role":"system","content":[],
+                    "clear_at":null,"cache_control":null,"output_config":{"effort":"medium"}
+                }
+            ]
+        });
+        let request = parse_request(raw.to_string().as_bytes()).expect("request");
+
+        assert_eq!(request_to_value(&request).expect("native"), raw);
+    }
+
+    #[test]
+    fn parse_request_ignores_controls_outside_history_system_and_unknown_message_fields() {
+        let raw = json!({
+            "model":"claude-fable-5-2",
+            "max_tokens":1024,
+            "messages":[
+                {"role":"user","content":"hello","output_config":{"effort":"high"}},
+                {"role":"system","content":"context","unknown_field":true},
+                {"role":"assistant","content":[{"type":"text","text":"done"}],"clear_at":"never"}
+            ]
+        });
+        let request = parse_request(raw.to_string().as_bytes()).expect("request");
+
         assert!(
             request
-                .instructions
+                .input
                 .iter()
-                .flatten()
-                .chain(&request.input)
-                .all(|item| item
-                    .source_extensions
-                    .as_ref()
-                    .and_then(|extensions| extensions.fields.get("output_config"))
-                    .is_none())
+                .all(|item| item.source_extensions.is_none())
         );
-
-        let native = request_to_value(&request).expect("native");
-        assert_eq!(
-            native["system"],
-            json!([{"type":"text","text":"# Environment"}])
-        );
-        assert!(
-            native["messages"]
-                .as_array()
-                .expect("messages")
-                .iter()
-                .all(|message| message.get("output_config").is_none())
-        );
-        assert_eq!(native["output_config"]["effort"], json!("high"));
     }
 
     #[test]
     fn output_config_effort_is_visible_to_capabilities_and_native_format_is_preserved() {
         let raw = json!({"model":"claude","max_tokens":8192,
             "messages":[{"role":"user","content":"hello"}],
-            "output_config":{"effort":"max","format":{"type":"json_schema","schema":{"type":"object"}}}
+            "output_config":{
+                "effort":"max",
+                "format":{
+                    "type":"json_schema",
+                    "schema":{
+                        "type":"object","properties":{"answer":{"type":"string"}},
+                        "required":["answer"],"additionalProperties":false
+                    }
+                }
+            }
         });
         let request = request_from_value(&raw).expect("request");
         assert_eq!(
@@ -1301,6 +1737,10 @@ mod tests {
                 .as_ref()
                 .and_then(|effort| effort.as_str()),
             Some("max")
+        );
+        assert_eq!(
+            request.options.response_format.as_ref(),
+            Some(&raw["output_config"]["format"])
         );
         assert_eq!(
             request_to_value(&request).expect("native")["output_config"],
@@ -1325,6 +1765,83 @@ mod tests {
     use crate::openai_http_mapping::validate_unified_request;
     use crate::provider::{UnifiedPartLocation, UnifiedUsageUpdate};
     use serde_json::json;
+
+    #[test]
+    fn request_roundtrip_preserves_native_history_system_boundaries_and_cache() {
+        let raw = json!({
+            "model":"claude-opus-4-8",
+            "max_tokens":1024,
+            "cache_control":{"type":"ephemeral","ttl":"1h"},
+            "system":[{"type":"text","text":"base policy"}],
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"start"}]},
+                {"role":"system","content":[
+                    {"type":"text","text":"session context","cache_control":{"type":"ephemeral"}}
+                ]},
+                {"role":"assistant","content":[{"type":"text","text":"ready"}]},
+                {"role":"user","content":[{"type":"text","text":"continue"}]},
+                {"role":"system","content":[{"type":"text","text":"separate context"}]},
+                {"role":"assistant","content":[{"type":"text","text":"done"}]},
+                {"role":"user","content":[{"type":"text","text":"summarize"}]}
+            ]
+        });
+        let request = parse_request(raw.to_string().as_bytes()).expect("request");
+        assert_eq!(
+            request
+                .source_extensions
+                .as_ref()
+                .and_then(|extensions| extensions.fields.get("cache_control")),
+            Some(&raw["cache_control"])
+        );
+        assert_eq!(request_to_value(&request).expect("native"), raw);
+    }
+
+    #[test]
+    fn request_from_chat_keeps_system_and_developer_as_top_level_messages_instructions() {
+        let request = chat_completions::request_from_value(&json!({
+            "model":"claude",
+            "messages":[
+                {"role":"user","content":"start"},
+                {"role":"system","content":"policy"},
+                {"role":"developer","content":"context"}
+            ]
+        }))
+        .expect("Chat request");
+        assert_eq!(
+            request_to_value(&request).expect("Messages request"),
+            json!({
+                "model":"claude",
+                "system":[{"type":"text","text":"policy"},{"type":"text","text":"context"}],
+                "messages":[{"role":"user","content":[{"type":"text","text":"start"}]}]
+            })
+        );
+    }
+
+    #[test]
+    fn request_from_responses_keeps_system_and_developer_as_top_level_messages_instructions() {
+        let request = responses::request_from_value(&json!({
+            "model":"claude",
+            "instructions":"base policy",
+            "input":[
+                {"type":"message","role":"user","content":"start"},
+                {"type":"message","role":"system","content":"policy"},
+                {"type":"message","role":"developer","content":"context"}
+            ]
+        }))
+        .expect("Responses request");
+        assert_eq!(
+            request_to_value(&request).expect("Messages request"),
+            json!({
+                "model":"claude",
+                "system":[
+                    {"type":"text","text":"base policy"},
+                    {"type":"text","text":"policy"},
+                    {"type":"text","text":"context"}
+                ],
+                "messages":[{"role":"user","content":[{"type":"text","text":"start"}]}]
+            })
+        );
+    }
 
     #[test]
     fn request_roundtrip_preserves_interleaved_blocks_and_cache() {

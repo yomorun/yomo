@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use futures_core::Stream;
 use log::{Level, debug, log_enabled};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -203,6 +203,9 @@ pub struct UnifiedRequest {
     pub controls: UnifiedRequestControls,
     /// Local tool context. Native serializers must never forward this upstream.
     pub execution_context: Option<Value>,
+    /// Ingress protocol, even when the client sent no protocol-specific extensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_protocol: Option<UnifiedSourceProtocol>,
     pub source_extensions: Option<UnifiedSourceExtensions>,
     /// Application-supplied HTTP headers for the concrete upstream call.
     /// Never serialized into a client or upstream request body.
@@ -1887,6 +1890,61 @@ pub fn adapt_bound_request(
     validate_bound_request(request, binding)
 }
 
+/// Find a native Messages history control that has no equivalent in OpenAI requests.
+pub(crate) fn unsupported_messages_system_control(
+    request: &UnifiedRequest,
+) -> Option<&'static str> {
+    if request.source_protocol != Some(UnifiedSourceProtocol::Messages) {
+        return None;
+    }
+    for item in &request.input {
+        let UnifiedInputItemKind::Message {
+            role: UnifiedRole::System,
+            content,
+            ..
+        } = &item.kind
+        else {
+            continue;
+        };
+        if let Some(extensions) = item
+            .source_extensions
+            .as_ref()
+            .filter(|extensions| extensions.protocol == UnifiedSourceProtocol::Messages)
+        {
+            let fields = &extensions.fields;
+            if fields
+                .get("clear_at")
+                .is_some_and(|value| !value.is_null() && value != "never")
+            {
+                return Some("Messages mid-conversation system clear_at");
+            }
+            if fields.get("output_config").is_some_and(|value| {
+                let empty_with_text = value.as_object().is_some_and(Map::is_empty)
+                    && content.iter().any(|part| {
+                        matches!(&part.kind,
+                        UnifiedContentPartKind::Text { text, .. } if !text.is_empty())
+                    });
+                !value.is_null() && !empty_with_text
+            }) {
+                return Some("Messages mid-conversation system output_config");
+            }
+            if fields
+                .get("cache_control")
+                .is_some_and(|value| !value.is_null())
+            {
+                return Some("Messages mid-conversation system cache_control");
+            }
+        }
+        if content.iter().any(|part| {
+            matches!(&part.cache_control,
+            Some(UnifiedCacheControl::Messages(value)) if !value.is_null())
+        }) {
+            return Some("Messages mid-conversation system content cache_control");
+        }
+    }
+    None
+}
+
 /// Reject request state the bound dialect cannot express.
 ///
 /// Unlike [`adapt_bound_request`] this never rewrites the request, so callers
@@ -1908,6 +1966,13 @@ pub fn validate_bound_request(
             param: Some(param.into()),
         },
     };
+    if matches!(
+        dialect,
+        Dialect::OpenAiChatCompletions | Dialect::OpenAiResponses
+    ) && let Some(control) = unsupported_messages_system_control(request)
+    {
+        return Err(invalid(control));
+    }
     if dialect != Dialect::OpenAiResponses {
         // "auto" requests no specific summary shape and reasoning summaries
         // reach the client through the response mapping, so it is a no-op for
@@ -2176,6 +2241,84 @@ mod tests {
             request.context.previous_response_id.as_deref(),
             Some("response-id")
         );
+    }
+
+    #[test]
+    fn openai_bindings_reject_native_messages_system_controls_they_cannot_encode() {
+        use crate::api::{chat_completions, messages, responses};
+
+        for (message, control) in [
+            (
+                json!({"role":"system","content":"temporary","clear_at":"next_user_message"}),
+                "clear_at",
+            ),
+            (
+                json!({"role":"system","content":[],"output_config":{"effort":"low"}}),
+                "output_config",
+            ),
+            (
+                json!({"role":"system","content":[],"output_config":{}}),
+                "output_config",
+            ),
+            (
+                json!({"role":"system","content":"update","cache_control":{"type":"ephemeral"}}),
+                "cache_control",
+            ),
+            (
+                json!({"role":"system","content":[{"type":"text","text":"update","cache_control":{"type":"ephemeral"}}]}),
+                "content cache_control",
+            ),
+        ] {
+            let request = messages::request_from_value(&json!({"model":"claude","messages":[
+                {"role":"user","content":"ask"}, message
+            ]}))
+            .expect("native Messages request");
+            let expected = format!("Messages mid-conversation system {control}");
+            for dialect in [Dialect::OpenAiChatCompletions, Dialect::OpenAiResponses] {
+                assert!(
+                    matches!(validate_bound_request(&request, &binding(dialect)), Err(ProviderError::Public { error, .. })
+                    if error.param.as_deref() == Some(expected.as_str()))
+                );
+            }
+            assert!(
+                chat_completions::request_to_value(&request)
+                    .expect_err("unsupported Chat control")
+                    .contains(&expected)
+            );
+            assert!(
+                responses::request_to_value(&request)
+                    .expect_err("unsupported Responses control")
+                    .contains(&expected)
+            );
+            assert!(validate_bound_request(&request, &binding(Dialect::AnthropicMessages)).is_ok());
+        }
+    }
+
+    #[test]
+    fn openai_encoding_keeps_native_system_order_and_accepts_inert_controls() {
+        use crate::api::{chat_completions, messages, responses};
+
+        let request = messages::request_from_value(&json!({"model":"claude","messages":[
+            {"role":"user","content":"ask"},
+            {"role":"system","clear_at":"never","cache_control":null,"output_config":{},
+                "content":[{"type":"text","text":"update","cache_control":null}]},
+            {"role":"assistant","content":"ready"},
+            {"role":"user","content":"continue"}
+        ]}))
+        .expect("native Messages request");
+        for dialect in [Dialect::OpenAiChatCompletions, Dialect::OpenAiResponses] {
+            assert!(validate_bound_request(&request, &binding(dialect)).is_ok());
+        }
+        let chat = chat_completions::request_to_value(&request).expect("Chat request");
+        let responses = responses::request_to_value(&request).expect("Responses request");
+        for key in ["clear_at", "output_config", "cache_control"] {
+            assert!(chat["messages"][1].get(key).is_none());
+            assert!(responses["input"][1].get(key).is_none());
+        }
+        assert_eq!(chat["messages"][1]["role"], "system");
+        assert_eq!(chat["messages"][1]["content"][0]["text"], "update");
+        assert_eq!(responses["input"][1]["role"], "system");
+        assert_eq!(responses["input"][1]["content"][0]["text"], "update");
     }
 
     #[test]
