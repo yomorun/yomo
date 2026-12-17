@@ -320,6 +320,7 @@ impl ModelProfileRegistry {
         profiles.insert("gpt-6.1-sol".to_owned(), Arc::new(gpt_6_1_sol::PROFILE));
         profiles.insert("gpt-6.1-terra".to_owned(), Arc::new(gpt_6_1_terra::PROFILE));
         profiles.insert("gpt-6.2-astra".to_owned(), Arc::new(gpt_6_astra::PROFILE));
+        profiles.insert("gpt-6.3-astra".to_owned(), Arc::new(gpt_6_astra::PROFILE));
         profiles.insert("gpt-6.2-sol".to_owned(), Arc::new(gpt_6_1_sol::PROFILE));
         profiles.insert("gpt-5.5".to_owned(), Arc::new(gpt_5_5::PROFILE));
         profiles.insert("gpt-5.4".to_owned(), Arc::new(gpt_5_4::PROFILE));
@@ -781,6 +782,7 @@ mod tests {
             ("gpt-6.1-sol", false, true, true),
             ("gpt-6.1-terra", true, true, true),
             ("gpt-6.2-astra", false, true, true),
+            ("gpt-6.3-astra", false, true, true),
             ("gpt-6.2-sol", false, true, true),
         ];
         let profiles = ModelProfileRegistry::default();
