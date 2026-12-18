@@ -480,7 +480,7 @@ pub(super) fn apply_gemini_reasoning_controls(
         return Ok(());
     }
 
-    let level = effort
+    let effort_level = effort
         .map(|value| match value.as_str() {
             Some("low") => Ok(VertexThinkingLevel::Low),
             Some("medium") => Ok(VertexThinkingLevel::Medium),
@@ -497,13 +497,15 @@ pub(super) fn apply_gemini_reasoning_controls(
         })
         .transpose()?;
 
+    let mut budget_level: Option<VertexThinkingLevel> = None;
+    let mut display_include: Option<bool> = None;
     let mut include_thoughts = generation
         .as_ref()
         .and_then(|config| config.thinking_config.as_ref())
         .and_then(|config| config.include_thoughts);
     if let Some(thinking) = thinking {
         validate_thinking_modes(Some(thinking), &["enabled", "adaptive"], public_model)?;
-        if level.is_some() && !is_adaptive_thinking(Some(thinking)) {
+        if effort_level.is_some() && !is_adaptive_thinking(Some(thinking)) {
             return Err(ModelProfileError::InvalidRequest {
                 message: format!(
                     "{public_model} cannot combine reasoning_effort with explicit thinking"
@@ -514,6 +516,45 @@ pub(super) fn apply_gemini_reasoning_controls(
         for (key, value) in thinking.as_object().into_iter().flatten() {
             match key.as_str() {
                 "type" => {}
+                "budget_tokens" => {
+                    let budget =
+                        value
+                            .as_i64()
+                            .ok_or_else(|| ModelProfileError::InvalidRequest {
+                                message: "thinking.budget_tokens must be an integer".to_owned(),
+                                param: Some("thinking.budget_tokens".to_owned()),
+                            })?;
+                    budget_level = Some(gemini_budget_to_level(
+                        budget,
+                        supports_xhigh,
+                        public_model,
+                    )?);
+                }
+                "display" => {
+                    // Gemini has no display modes. `summarized` and `omitted` map onto
+                    // include_thoughts; `updates` is accepted and ignored (see below).
+                    let mode = value
+                        .as_str()
+                        .ok_or_else(|| ModelProfileError::InvalidRequest {
+                            message: "thinking.display must be a string".to_owned(),
+                            param: Some("thinking.display".to_owned()),
+                        })?;
+                    display_include = match mode {
+                        "summarized" => Some(true),
+                        "omitted" => Some(false),
+                        // `updates` only changes Anthropic's status-line output; Gemini has
+                        // no equivalent, so it is accepted and ignored.
+                        "updates" => None,
+                        other => {
+                            return Err(unsupported_capability(
+                                format!(
+                                    "{public_model} does not support thinking.display `{other}`"
+                                ),
+                                "thinking.display",
+                            ));
+                        }
+                    };
+                }
                 "include_thoughts" | "includeThoughts" => {
                     let param = format!("thinking.{key}");
                     let flag =
@@ -547,6 +588,10 @@ pub(super) fn apply_gemini_reasoning_controls(
         }
     }
 
+    // An explicit effort wins; otherwise the budget range selects the level.
+    let level = effort_level.or(budget_level);
+    // An explicit include_thoughts wins over display; display only fills an unset flag.
+    let include_thoughts = include_thoughts.or(display_include);
     if level.is_some() || include_thoughts.is_some() {
         let include_thoughts = include_thoughts.or_else(|| level.is_some().then_some(true));
         generation
@@ -558,6 +603,32 @@ pub(super) fn apply_gemini_reasoning_controls(
         });
     }
     Ok(())
+}
+
+/// Map a `thinking.budget_tokens` value to a Gemini thinking level by range.
+///
+/// The upper bounds are the pi-ai default budgets (low 2048, medium 8192,
+/// high 16384), so every budget pi-ai produces lands on its own level. Budgets
+/// above the highest range use the model's maximum level: XHIGH when the model
+/// supports it, HIGH otherwise. Negative budgets are rejected.
+pub(super) fn gemini_budget_to_level(
+    budget: i64,
+    supports_xhigh: bool,
+    public_model: &str,
+) -> Result<VertexThinkingLevel, ModelProfileError> {
+    if budget < 0 {
+        return Err(ModelProfileError::InvalidRequest {
+            message: format!("{public_model} requires thinking.budget_tokens to be 0 or greater"),
+            param: Some("thinking.budget_tokens".to_owned()),
+        });
+    }
+    Ok(match budget {
+        0..=2048 => VertexThinkingLevel::Low,
+        2049..=8192 => VertexThinkingLevel::Medium,
+        8193..=16384 => VertexThinkingLevel::High,
+        _ if supports_xhigh => VertexThinkingLevel::Xhigh,
+        _ => VertexThinkingLevel::High,
+    })
 }
 
 /// Reject a caller-specified output limit above a verified model cap.
@@ -957,7 +1028,121 @@ mod tests {
     use crate::models::ModelProfileError;
     use crate::provider::{ReasoningEffort, ReasoningEffortLevel};
 
-    use super::validate_named_effort;
+    use serde_json::json;
+
+    use super::{apply_gemini_reasoning_controls, gemini_budget_to_level, validate_named_effort};
+    use crate::dialects::google_vertex::types::VertexThinkingLevel;
+
+    #[test]
+    fn gemini_budget_maps_each_range_to_its_level() {
+        for (budget, expected) in [
+            (0, VertexThinkingLevel::Low),
+            (1, VertexThinkingLevel::Low),
+            (2048, VertexThinkingLevel::Low),
+            (2049, VertexThinkingLevel::Medium),
+            (8192, VertexThinkingLevel::Medium),
+            (8193, VertexThinkingLevel::High),
+            (16384, VertexThinkingLevel::High),
+        ] {
+            assert_eq!(
+                gemini_budget_to_level(budget, true, "m").expect("in range"),
+                expected,
+                "budget {budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_budget_above_the_top_range_uses_the_model_maximum() {
+        assert_eq!(
+            gemini_budget_to_level(16385, true, "m").expect("overflow"),
+            VertexThinkingLevel::Xhigh
+        );
+        assert_eq!(
+            gemini_budget_to_level(16385, false, "m").expect("overflow"),
+            VertexThinkingLevel::High
+        );
+    }
+
+    #[test]
+    fn gemini_budget_rejects_only_negative_values() {
+        for budget in [-1, -16384, i64::MIN] {
+            assert!(
+                matches!(
+                    gemini_budget_to_level(budget, true, "m"),
+                    Err(ModelProfileError::InvalidRequest { param: Some(param), .. })
+                        if param == "thinking.budget_tokens"
+                ),
+                "budget {budget}"
+            );
+        }
+    }
+
+    fn gemini_include_thoughts(
+        thinking: serde_json::Value,
+    ) -> Result<Option<bool>, ModelProfileError> {
+        use crate::api;
+        use crate::provider::UnifiedSourceProtocol;
+        let request = api::request_from_value(
+            &serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hello"}],
+                "thinking": thinking
+            }),
+            UnifiedSourceProtocol::ChatCompletions,
+        )
+        .expect("parse Chat request");
+        let mut generation = None;
+        apply_gemini_reasoning_controls(&request, &mut generation, "m", true)?;
+        Ok(generation
+            .and_then(|config| config.thinking_config)
+            .and_then(|config| config.include_thoughts))
+    }
+
+    #[test]
+    fn gemini_display_maps_to_include_thoughts() {
+        assert_eq!(
+            gemini_include_thoughts(json!({"type":"enabled","display":"summarized"})).expect("ok"),
+            Some(true)
+        );
+        assert_eq!(
+            gemini_include_thoughts(json!({"type":"enabled","display":"omitted"})).expect("ok"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn gemini_explicit_include_thoughts_wins_over_display() {
+        assert_eq!(
+            gemini_include_thoughts(
+                json!({"type":"enabled","display":"omitted","include_thoughts":true})
+            )
+            .expect("ok"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn gemini_accepts_updates_display_and_ignores_it() {
+        assert_eq!(
+            gemini_include_thoughts(json!({"type":"enabled","display":"updates"})).expect("ok"),
+            None
+        );
+    }
+
+    #[test]
+    fn gemini_rejects_unknown_display_values() {
+        for display in ["unknown", ""] {
+            assert!(
+                matches!(
+                    gemini_include_thoughts(json!({"type":"enabled","display":display})),
+                    Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. })
+                        if param == "thinking.display"
+                ),
+                "display {display}"
+            );
+        }
+    }
 
     #[test]
     fn validate_named_effort_accepts_supported_or_unclassified_values() {

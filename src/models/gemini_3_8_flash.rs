@@ -6,7 +6,9 @@
 //!
 //! Binding: Google Vertex / Gemini generateContent.
 //! Reasoning effort: low, medium, high; other levels are rejected.
-//! Thinking: only `thinkingLevel`; explicit token budgets and disabled thinking are rejected.
+//! Thinking: only `thinkingLevel`; `thinking.budget_tokens` maps by range (0..=2048 LOW,
+//! 2049..=8192 MEDIUM, above that HIGH, since 3.8 Flash has no XHIGH). Negative budgets
+//! and disabled thinking are rejected.
 //! Output: capped at 65,536 tokens.
 //! Conversation: assistant-message prefill is rejected.
 //! Aliases: registered for every Gemini text alias routed to `gemini-3.8-flash`.
@@ -153,6 +155,29 @@ mod tests {
     }
 
     #[test]
+    fn maps_thinking_budget_ranges_to_levels() {
+        for (budget, expected) in [
+            (0, VertexThinkingLevel::Low),
+            (2048, VertexThinkingLevel::Low),
+            (2049, VertexThinkingLevel::Medium),
+            (8192, VertexThinkingLevel::Medium),
+            (8193, VertexThinkingLevel::High),
+            (16384, VertexThinkingLevel::High),
+            (16385, VertexThinkingLevel::High),
+            (100_000, VertexThinkingLevel::High),
+        ] {
+            let request = chat_request(json!({
+                "model": "gemini-3.8-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+                "thinking": {"type": "enabled", "budget_tokens": budget}
+            }));
+            let config =
+                thinking(adapt_38(&request).expect("budget maps to a level")).expect("level");
+            assert_eq!(config.thinking_level, Some(expected), "{budget}");
+        }
+    }
+
+    #[test]
     fn rejects_unsupported_thinking_and_effort() {
         for (controls, expected_param) in [
             (json!({"reasoning_effort":"none"}), "reasoning_effort"),
@@ -160,11 +185,7 @@ mod tests {
             (json!({"reasoning_effort":"xhigh"}), "reasoning_effort"),
             (json!({"thinking":{"type":"disabled"}}), "thinking.type"),
             (
-                json!({"thinking":{"type":"enabled","budget_tokens":1024}}),
-                "thinking.budget_tokens",
-            ),
-            (
-                json!({"reasoning_effort":"high","thinking":{"type":"adaptive","display":"updates"}}),
+                json!({"reasoning_effort":"high","thinking":{"type":"adaptive","display":"hologram"}}),
                 "thinking.display",
             ),
         ] {

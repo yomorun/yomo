@@ -6,7 +6,9 @@
 //!
 //! Binding: Google Vertex / Gemini generateContent.
 //! Reasoning effort: low, medium, high; other levels are rejected.
-//! Thinking: only `thinkingLevel`; explicit token budgets and disabled thinking are rejected.
+//! Thinking: only `thinkingLevel`; `thinking.budget_tokens` maps by range (0..=2048 LOW,
+//! 2049..=8192 MEDIUM, above that HIGH, since Argon has no XHIGH). Negative budgets and
+//! disabled thinking are rejected.
 //! Output: capped at 65,536 tokens streaming and 32,768 tokens non-streaming.
 //! Conversation: assistant-message prefill is rejected.
 

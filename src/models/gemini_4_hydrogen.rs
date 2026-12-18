@@ -5,7 +5,10 @@
 //! Binding: Google Vertex / Gemini generateContent, exact public model `gemini-4-hydrogen`.
 //! Reasoning effort: low, medium, high, xhigh; other levels are rejected.
 //! Thinking: only `thinkingLevel` (LOW, MEDIUM, HIGH, XHIGH); the model rejects
-//! `thinking_budget` and `thinking_level="MINIMAL"` with HTTP 400.
+//! `thinking_budget` and `thinking_level="MINIMAL"` with HTTP 400. A client
+//! `thinking.budget_tokens` is mapped by range: 0..=2048 LOW, 2049..=8192 MEDIUM,
+//! 8193..=16384 HIGH, above that XHIGH (the budget bounds are the pi-ai defaults).
+//! Negative budgets are rejected.
 //! Output: 65,536 tokens per foreground segment.
 //! Sampling: custom temperature, top-p, and top-k values are ignored.
 
@@ -122,11 +125,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_explicit_thinking_budget() {
+    fn maps_thinking_budget_ranges_to_levels() {
+        for (budget, expected) in [
+            (0, VertexThinkingLevel::Low),
+            (2048, VertexThinkingLevel::Low),
+            (2049, VertexThinkingLevel::Medium),
+            (8192, VertexThinkingLevel::Medium),
+            (8193, VertexThinkingLevel::High),
+            (16384, VertexThinkingLevel::High),
+            (16385, VertexThinkingLevel::Xhigh),
+            (100_000, VertexThinkingLevel::Xhigh),
+        ] {
+            let request = chat_request(json!({
+                "model": "gemini-4-hydrogen",
+                "messages": [{"role": "user", "content": "hello"}],
+                "thinking": {"type": "enabled", "budget_tokens": budget}
+            }));
+            let mut body = base_body();
+            Gemini4HydrogenProfile
+                .adapt_gemini_generate_content_request(
+                    &request,
+                    &binding("gemini-4-hydrogen"),
+                    &mut body,
+                )
+                .expect("budget maps to a level");
+            assert_eq!(thinking_level(body), Some(expected), "{budget}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_negative_thinking_budget() {
         let request = chat_request(json!({
             "model": "gemini-4-hydrogen",
             "messages": [{"role": "user", "content": "hello"}],
-            "thinking": {"type": "enabled", "budget_tokens": 2048}
+            "thinking": {"type": "enabled", "budget_tokens": -1}
         }));
         let mut body = base_body();
         let result = Gemini4HydrogenProfile.adapt_gemini_generate_content_request(
@@ -135,7 +167,7 @@ mod tests {
             &mut body,
         );
         assert!(
-            matches!(result, Err(ModelProfileError::UnsupportedCapability { param: Some(param), .. }) if param == "thinking.budget_tokens")
+            matches!(result, Err(ModelProfileError::InvalidRequest { param: Some(param), .. }) if param == "thinking.budget_tokens")
         );
     }
 
