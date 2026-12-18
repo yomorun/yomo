@@ -79,6 +79,7 @@ pub(crate) struct VertexStreamState {
     pub(crate) started: bool,
     pub(crate) completed: bool,
     saw_tool_call: bool,
+    tool_call_count: usize,
     pub(crate) request_id: String,
     pub(crate) model: String,
     pub(crate) created_at: String,
@@ -1174,7 +1175,12 @@ pub(crate) fn map_vertex_stream_chunk(
         );
     }
 
-    let calls = extract_tool_calls_from_candidate(&candidate, &state.request_id);
+    let calls = extract_stream_tool_calls_from_candidate(
+        &candidate,
+        &state.request_id,
+        state.tool_call_count,
+    );
+    state.tool_call_count += calls.len();
     cache_thought_signatures(thought_signatures, &calls);
     if let Some(calls) = map_extracted_tool_calls(calls) {
         state.saw_tool_call = true;
@@ -1435,6 +1441,45 @@ fn extract_tool_calls_from_candidate(
             .map(|tool_call| (tool_call, call.thought_signature.clone()))
         })
         .collect::<Vec<_>>()
+}
+
+/// Gemini streams separate function calls in separate chunks, each with a
+/// part index of zero. Streaming ids therefore use a response-wide counter so
+/// distinct calls never collapse into one tool call downstream.
+fn extract_stream_tool_calls_from_candidate(
+    candidate: &VertexCandidate,
+    request_id: &str,
+    id_offset: usize,
+) -> Vec<(ToolCall, Option<String>)> {
+    let Some(parts) = candidate
+        .content
+        .as_ref()
+        .map(|value| value.parts.as_slice())
+    else {
+        return Vec::new();
+    };
+
+    let mut calls = Vec::new();
+    for part in parts {
+        let Some(VertexFunctionCall { name, args }) = part.function_call.clone() else {
+            continue;
+        };
+        let id = ensure_tool_call_id(request_id, id_offset + calls.len());
+        calls.push((
+            ToolCall {
+                id: Some(id),
+                name,
+                description: String::new(),
+                arguments: if args.is_null() {
+                    "{}".to_string()
+                } else {
+                    args.to_string()
+                },
+            },
+            part.thought_signature.clone(),
+        ));
+    }
+    calls
 }
 
 fn map_extracted_tool_calls(calls: Vec<(ToolCall, Option<String>)>) -> Option<Vec<ToolCall>> {
@@ -2112,6 +2157,60 @@ mod tests {
             _ => None,
         });
         assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn map_vertex_stream_chunk_assigns_unique_ids_to_tool_calls_in_separate_chunks() {
+        let mut state = VertexStreamState {
+            model: "gemini-3.8-flash".to_string(),
+            ..Default::default()
+        };
+        let thought_signatures = Arc::new(Mutex::new(ThoughtSignatureStore::new(16)));
+
+        let mut calls = Vec::new();
+        for (name, args) in [
+            ("glob_files", json!({"pattern": "*"})),
+            ("read_file", json!({"path": "a.txt"})),
+            ("bash", json!({"command": "pwd"})),
+        ] {
+            let chunk: VertexGenerateContentResponse = serde_json::from_value(json!({
+                "candidates": [{"content": {"role": "model", "parts": [{
+                    "functionCall": {"name": name, "args": args}
+                }]}}],
+                "responseId": "resp-stream"
+            }))
+            .expect("function call chunk");
+
+            for event in map_vertex_stream_chunk(&chunk, &mut state, &thought_signatures) {
+                let UnifiedEventKind::OutputItemDone { item } = event.kind else {
+                    continue;
+                };
+                if let UnifiedOutputItemKind::FunctionCall {
+                    call_id, arguments, ..
+                } = item.kind
+                {
+                    calls.push((call_id, arguments));
+                }
+            }
+        }
+
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "resp-stream-tool-0".to_string(),
+                    "{\"pattern\":\"*\"}".to_string()
+                ),
+                (
+                    "resp-stream-tool-1".to_string(),
+                    "{\"path\":\"a.txt\"}".to_string()
+                ),
+                (
+                    "resp-stream-tool-2".to_string(),
+                    "{\"command\":\"pwd\"}".to_string()
+                ),
+            ]
+        );
     }
 
     #[test]
