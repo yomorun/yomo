@@ -1121,6 +1121,29 @@ impl AnthropicSseState {
                     extra: Default::default(),
                 }));
             }
+            UnifiedEventKind::ContentPartDelta {
+                delta: UnifiedContentDelta::Signature(signature),
+            } => {
+                let (index, opened) = self.ensure_block(BlockKind::Thinking, "");
+                if opened {
+                    frames.push(Self::frame(&AnthropicStreamEvent::ContentBlockStart {
+                        index,
+                        content_block: AnthropicResponseContentBlock::Thinking {
+                            thinking: String::new(),
+                            signature: String::new(),
+                            extra: Default::default(),
+                        },
+                        extra: Default::default(),
+                    }));
+                }
+                frames.push(Self::frame(&AnthropicStreamEvent::ContentBlockDelta {
+                    index,
+                    delta: crate::anthropic_messages_types::AnthropicContentDelta::SignatureDelta {
+                        signature: signature.clone(),
+                    },
+                    extra: Default::default(),
+                }));
+            }
             UnifiedEventKind::OutputItemAdded { item }
                 if matches!(item.kind, UnifiedOutputItemKind::FunctionCall { .. }) =>
             {
@@ -2221,6 +2244,41 @@ mod tests {
         let delta = joined.find("input_json_delta").expect("delta");
         let stop = joined.find("content_block_stop").expect("stop");
         assert!(start < delta && delta < stop, "block order");
+    }
+
+    /// A thinking signature streams into the open thinking block as `signature_delta`.
+    #[test]
+    fn stream_state_machine_emits_signature_delta_in_thinking_block() {
+        let thinking = |text: &str| {
+            UnifiedEvent::new(UnifiedEventKind::ContentPartDelta {
+                delta: UnifiedContentDelta::Thinking(text.into()),
+            })
+        };
+        let signature = |value: &str| {
+            UnifiedEvent::new(UnifiedEventKind::ContentPartDelta {
+                delta: UnifiedContentDelta::Signature(value.into()),
+            })
+        };
+        let mut state = AnthropicSseState::new();
+        let mut frames = Vec::new();
+        frames.extend(state.on_event(&thinking("plan")));
+        frames.extend(state.on_event(&signature("sig-abc")));
+        frames.extend(state.on_event(&thinking(" more")));
+        let joined = frames.concat();
+
+        assert_eq!(
+            joined.matches("event: content_block_start\n").count(),
+            1,
+            "signature must reuse the open thinking block"
+        );
+        assert!(joined.contains(r#""type":"signature_delta""#));
+        assert!(joined.contains(r#""signature":"sig-abc""#));
+        let thinking_at = joined.find("\"thinking_delta\"").expect("thinking delta");
+        let signature_at = joined.find("\"signature_delta\"").expect("signature delta");
+        assert!(
+            thinking_at < signature_at,
+            "signature follows its thinking text"
+        );
     }
 
     /// Tool loop: parse(tool_use) -> IR tool_calls; parse(tool_result) -> IR tool message.

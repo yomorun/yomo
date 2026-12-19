@@ -1870,26 +1870,40 @@ impl ConverseStreamState {
                                 ),
                             );
                         }
-                        ContentBlockDelta::ReasoningContent(reasoning_delta) => {
-                            if let aws_sdk_bedrockruntime::types::ReasoningContentBlockDelta::Text(
+                        ContentBlockDelta::ReasoningContent(reasoning_delta) => match reasoning_delta
+                        {
+                            aws_sdk_bedrockruntime::types::ReasoningContentBlockDelta::Text(
                                 text,
-                            ) = reasoning_delta
-                            {
-                                if !text.is_empty() {
-                                    out.push(
-                                        UnifiedEvent::new(UnifiedEventKind::ContentPartDelta {
-                                            delta: UnifiedContentDelta::Thinking(text.clone()),
-                                        })
-                                        .located(
-                                            0,
-                                            self.request_id(),
-                                            0,
-                                            Some(UnifiedPartLocation::Content(index as u32)),
-                                        ),
-                                    );
-                                }
+                            ) if !text.is_empty() => {
+                                out.push(
+                                    UnifiedEvent::new(UnifiedEventKind::ContentPartDelta {
+                                        delta: UnifiedContentDelta::Thinking(text.clone()),
+                                    })
+                                    .located(
+                                        0,
+                                        self.request_id(),
+                                        0,
+                                        Some(UnifiedPartLocation::Content(index as u32)),
+                                    ),
+                                );
                             }
-                        }
+                            aws_sdk_bedrockruntime::types::ReasoningContentBlockDelta::Signature(
+                                signature,
+                            ) if !signature.is_empty() => {
+                                out.push(
+                                    UnifiedEvent::new(UnifiedEventKind::ContentPartDelta {
+                                        delta: UnifiedContentDelta::Signature(signature.clone()),
+                                    })
+                                    .located(
+                                        0,
+                                        self.request_id(),
+                                        0,
+                                        Some(UnifiedPartLocation::Content(index as u32)),
+                                    ),
+                                );
+                            }
+                            _ => {}
+                        },
                         _ => {}
                     }
                 }
@@ -3040,6 +3054,51 @@ mod tests {
             &event.kind,
             UnifiedEventKind::ContentPartDelta { delta: UnifiedContentDelta::Thinking(delta) } if delta == "plan"
         )));
+    }
+
+    #[test]
+    fn converse_stream_forwards_reasoning_signature_as_signature_delta() {
+        let mut state = ConverseStreamState::new("m".into());
+
+        let events = state.on_event(ConverseStreamOutput::ContentBlockDelta(
+            ContentBlockDeltaEvent::builder()
+                .content_block_index(0)
+                .delta(ContentBlockDelta::ReasoningContent(
+                    ReasoningContentBlockDelta::Text("plan".into()),
+                ))
+                .build()
+                .expect("reasoning delta"),
+        ));
+        assert!(events.iter().any(|event| matches!(
+            &event.kind,
+            UnifiedEventKind::ContentPartDelta { delta: UnifiedContentDelta::Thinking(delta) } if delta == "plan"
+        )));
+
+        let events = state.on_event(ConverseStreamOutput::ContentBlockDelta(
+            ContentBlockDeltaEvent::builder()
+                .content_block_index(0)
+                .delta(ContentBlockDelta::ReasoningContent(
+                    ReasoningContentBlockDelta::Signature("sig-abc".into()),
+                ))
+                .build()
+                .expect("signature delta"),
+        ));
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                UnifiedEventKind::ContentPartDelta { delta: UnifiedContentDelta::Signature(value) } if value == "sig-abc"
+            )),
+            "Bedrock reasoning signature must reach the unified stream"
+        );
+        assert!(
+            events.iter().all(|event| !matches!(
+                &event.kind,
+                UnifiedEventKind::ContentPartDelta {
+                    delta: UnifiedContentDelta::Thinking(_)
+                }
+            )),
+            "a signature delta must not be emitted as thinking text"
+        );
     }
 
     #[test]
