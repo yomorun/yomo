@@ -1873,6 +1873,91 @@ mod tests {
         assert_eq!(request_to_value(&request).expect("native"), raw);
     }
 
+    /// Mirrors a real agent request: consecutive user turns, interleaved
+    /// thinking/text/tool_use assistant turns, adaptive thinking, and cache
+    /// markers on the system prompt and the final tool_result.
+    #[test]
+    fn request_roundtrip_preserves_agent_tool_loop_request() {
+        let raw = json!({
+            "model": "claude-haiku-5-5",
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "first user turn"}]},
+                {"role": "user", "content": [{"type": "text", "text": "second user turn with context"}]},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "I will run a command."},
+                    {"type": "tool_use", "id": "tooluse_a1", "name": "bash", "input": {
+                        "command": "ls -la",
+                        "description": "List files"
+                    }}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tooluse_a1", "content": "file-list", "is_error": false}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "need to check the build", "signature": "sig-opaque-1"},
+                    {"type": "text", "text": "Checking the build."},
+                    {"type": "tool_use", "id": "tooluse_b2", "name": "bash", "input": {
+                        "command": "cargo check",
+                        "description": "Run cargo check",
+                        "timeoutMs": 600000
+                    }}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tooluse_b2", "content": "Finished", "is_error": false}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tooluse_c3", "name": "bash", "input": {
+                        "command": "cargo test",
+                        "description": "Run tests"
+                    }}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tooluse_c3", "content": "ok", "is_error": false, "cache_control": {"type": "ephemeral"}}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "All checks pass."}
+                ]},
+                {"role": "user", "content": [{"type": "text", "text": "thanks"}]}
+            ],
+            "max_tokens": 128000,
+            "stream": true,
+            "system": [
+                {"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}}
+            ],
+            "tools": [
+                {
+                    "name": "apply_patch",
+                    "description": "Apply a patch.",
+                    "eager_input_streaming": true,
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"input": {"type": "string"}},
+                        "required": ["input"]
+                    }
+                },
+                {
+                    "name": "bash",
+                    "description": "Run a shell command.",
+                    "eager_input_streaming": true,
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "description": {"type": "string"},
+                            "timeoutMs": {"type": "number"}
+                        },
+                        "required": ["description", "command"]
+                    },
+                    "cache_control": {"type": "ephemeral"}
+                }
+            ],
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": "high"}
+        });
+        let request = request_from_value(&raw).expect("request");
+        assert_eq!(request_to_value(&request).expect("native"), raw);
+    }
+
     fn text_event(id: &str, delta: &str, thinking: bool) -> UnifiedEvent {
         UnifiedEvent::new(UnifiedEventKind::ContentPartDelta {
             delta: if thinking {

@@ -2168,6 +2168,57 @@ mod tests {
         assert_eq!(request_to_value(&request).expect("native"), raw);
         assert!(super::super::chat_completions::request_to_value(&request).is_err());
     }
+
+    /// Mirrors a real agent request on the Responses `input` shape: developer
+    /// instructions, consecutive user turns, and assistant message, function
+    /// call, and function call output items, with reasoning and include controls.
+    #[test]
+    fn request_roundtrip_preserves_agent_tool_loop_request() {
+        let raw = json!({
+            "model": "claude-haiku-5-5",
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "You are a coding agent."}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first user turn"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "second user turn with context"}]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "I will list the files.", "annotations": []}
+                ], "status": "completed", "id": "msg_1"},
+                {"type": "function_call", "id": "fc_call_a1", "call_id": "call_a1", "name": "bash", "status": "completed",
+                 "arguments": "{\"command\":\"ls -la\",\"description\":\"List files\"}"},
+                {"type": "function_call_output", "call_id": "call_a1", "output": "file-list"},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "Checking the build.", "annotations": []}
+                ], "status": "completed", "id": "msg_2"},
+                {"type": "function_call", "id": "fc_call_b2", "call_id": "call_b2", "name": "bash", "status": "completed",
+                 "arguments": "{\"command\":\"cargo check\",\"description\":\"Run cargo check\",\"timeoutMs\":600000}"},
+                {"type": "function_call_output", "call_id": "call_b2", "output": "Finished"},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "All checks pass.", "annotations": []}
+                ], "status": "completed", "id": "msg_3"},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "thanks"}]}
+            ],
+            "stream": true,
+            "store": false,
+            "max_output_tokens": 128000,
+            "tools": [
+                {"type": "function", "name": "bash",
+                 "description": "Run a shell command.",
+                 "parameters": {
+                     "type": "object",
+                     "properties": {
+                         "command": {"type": "string"},
+                         "description": {"type": "string"},
+                         "timeoutMs": {"type": "number"}
+                     },
+                     "required": ["description", "command"]
+                 }}
+            ],
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "include": ["reasoning.encrypted_content"]
+        });
+        let request = request_from_value(&raw).expect("request");
+        assert_eq!(request_to_value(&request).expect("native"), raw);
+    }
     use crate::provider::{
         UnifiedCandidate, UnifiedEnding, UnifiedItemIdentity, UnifiedOutputItem,
         UnifiedPartLocation, UnifiedRole, UnifiedUsageUpdate,

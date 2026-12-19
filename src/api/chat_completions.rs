@@ -933,6 +933,58 @@ mod golden_tests {
         assert_eq!(original, roundtrip);
     }
 
+    /// Mirrors a real agent request: system + developer instructions,
+    /// consecutive user turns, assistant turns with unsigned
+    /// `reasoning_content`, `tool_calls` with JSON-string arguments, and
+    /// the matching `tool` messages.
+    #[test]
+    fn request_roundtrip_preserves_agent_tool_loop_request() {
+        let raw = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "You are a coding agent."}]},
+                {"role": "user", "content": [{"type": "text", "text": "first user turn"}]},
+                {"role": "user", "content": [{"type": "text", "text": "second user turn with context"}]},
+                {"role": "assistant", "content": null, "reasoning_content": "need to list files",
+                 "tool_calls": [{"id": "call_a1", "type": "function",
+                                 "function": {"name": "bash", "arguments": "{\"command\":\"ls -la\",\"description\":\"List files\"}"}}]},
+                {"role": "tool", "content": "file-list", "tool_call_id": "call_a1"},
+                {"role": "assistant", "content": null, "reasoning_content": "check the build",
+                 "tool_calls": [{"id": "call_b2", "type": "function",
+                                 "function": {"name": "bash", "arguments": "{\"command\":\"cargo check\",\"description\":\"Run cargo check\",\"timeoutMs\":600000}"}}]},
+                {"role": "tool", "content": "Finished", "tool_call_id": "call_b2"},
+                {"role": "assistant", "content": null,
+                 "tool_calls": [{"id": "call_c3", "type": "function",
+                                 "function": {"name": "bash", "arguments": "{\"command\":\"cargo test\",\"description\":\"Run tests\"}"}}]},
+                {"role": "tool", "content": "ok", "tool_call_id": "call_c3"},
+                {"role": "assistant", "content": [{"type": "text", "text": "All checks pass."}]},
+                {"role": "user", "content": [{"type": "text", "text": "thanks"}]}
+            ],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "store": false,
+            "max_completion_tokens": 93042,
+            "tools": [
+                {"type": "function", "function": {
+                    "name": "bash",
+                    "description": "Run a shell command.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "description": {"type": "string"},
+                            "timeoutMs": {"type": "number"}
+                        },
+                        "required": ["description", "command"]
+                    }
+                }}
+            ],
+            "reasoning_effort": "high"
+        });
+        let request = request_from_value(&raw).expect("request");
+        assert_eq!(request_to_value(&request).expect("native"), raw);
+    }
+
     /// golden: non-stream IR -> chat.completion JSON snapshot.
     #[test]
     fn non_stream_response_golden() {
