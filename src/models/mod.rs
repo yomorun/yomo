@@ -112,6 +112,8 @@ pub mod kimi_k3;
 pub mod minimax_m2_7;
 /// MiniMax M3 profile.
 pub mod minimax_m3;
+/// Muse Ember 1.1 request profile.
+pub mod muse_ember_1_1;
 /// Shared helpers used by model-specific profiles.
 mod profile_support;
 
@@ -356,6 +358,10 @@ impl ModelProfileRegistry {
         profiles.insert(
             "minimax-m2.7".to_owned(),
             Arc::new(minimax_m2_7::MinimaxM27Profile),
+        );
+        profiles.insert(
+            "muse-ember-1.1".to_owned(),
+            Arc::new(muse_ember_1_1::MuseEmber11Profile),
         );
         let gemini_38_flash: Arc<dyn ModelProfile> =
             Arc::new(gemini_3_8_flash::Gemini38FlashProfile);
