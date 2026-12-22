@@ -1154,4 +1154,125 @@ mod tests {
 
         assert!(state.usage_received);
     }
+
+    #[test]
+    fn map_request_places_one_cache_breakpoint_on_last_user_block() {
+        let mut request = basic_chat_request(None, None);
+        request.messages = vec![
+            Message {
+                role: Role::User,
+                content: Content::Text("first".to_string()),
+                reasoning_content: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: Content::Text("reply".to_string()),
+                reasoning_content: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            Message {
+                role: Role::User,
+                content: Content::Text("second".to_string()),
+                reasoning_content: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        ];
+
+        let mapped = map_request(request, "claude-sonnet-5".to_string(), 4096, false)
+            .expect("request should map");
+        let values = serde_json::to_value(&mapped.messages).expect("messages should serialize");
+
+        assert_eq!(values[0]["content"][0].get("cache_control"), None);
+        assert_eq!(
+            values[2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(cache_control_count(&values), 1);
+    }
+
+    #[test]
+    fn map_request_places_cache_breakpoint_on_last_tool_result() {
+        let request = ChatCompletionRequest {
+            model: "alias".to_string(),
+            messages: vec![
+                Message {
+                    role: Role::Assistant,
+                    content: Content::Text(String::new()),
+                    reasoning_content: None,
+                    tool_call_id: None,
+                    tool_calls: Some(vec![crate::openai_types::ToolCall {
+                        id: Some("call_1".to_string()),
+                        r#type: Some("function".to_string()),
+                        function: crate::openai_types::ToolCallFunction {
+                            name: "lookup".to_string(),
+                            arguments: "{}".to_string(),
+                            description: None,
+                        },
+                    }]),
+                },
+                Message {
+                    role: Role::Tool,
+                    content: Content::Text("ok".to_string()),
+                    reasoning_content: None,
+                    tool_call_id: Some("call_1".to_string()),
+                    tool_calls: None,
+                },
+            ],
+            n: None,
+            temperature: None,
+            top_p: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            logprobs: None,
+            top_logprobs: None,
+            modalities: None,
+            audio: None,
+            max_completion_tokens: None,
+            stop: None,
+            response_format: None,
+            thinking: None,
+            reasoning_effort: None,
+            chat_template_kwargs: None,
+            prediction: None,
+            verbosity: None,
+            tools: None,
+            tool_choice: None,
+            allowed_tools: None,
+            parallel_tool_calls: None,
+            service_tier: None,
+            seed: None,
+            stream: None,
+            stream_options: None,
+            metadata: None,
+            agent_context: None,
+        };
+
+        let mapped = map_request(request, "claude-sonnet-5".to_string(), 4096, false)
+            .expect("request should map");
+        let values = serde_json::to_value(&mapped.messages).expect("messages should serialize");
+
+        assert_eq!(values[1]["content"][0]["type"], "tool_result");
+        assert_eq!(
+            values[1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(cache_control_count(&values), 1);
+    }
+
+    fn cache_control_count(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.iter()
+                    .filter(|(key, _)| key.as_str() == "cache_control")
+                    .count()
+                    + map.values().map(cache_control_count).sum::<usize>()
+            }
+            serde_json::Value::Array(items) => items.iter().map(cache_control_count).sum(),
+            _ => 0,
+        }
+    }
 }

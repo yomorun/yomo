@@ -191,7 +191,7 @@ where
             return Ok(response);
         }
     };
-    apply_claude_max_tokens(&mut request, &body);
+    apply_legacy_max_tokens(&mut request, &body);
 
     let server_tools = state
         .tool_mgr
@@ -439,15 +439,20 @@ where
     }
 }
 
-/// `ChatCompletionRequest` drops the deprecated `max_tokens`; for claude-* models use it as
-/// `max_completion_tokens` when the latter is not set.
-fn apply_claude_max_tokens(request: &mut ChatCompletionRequest, body: &[u8]) {
+/// `ChatCompletionRequest` drops the deprecated `max_tokens`. Recover it from the raw body
+/// into `max_completion_tokens` when the latter is not set.
+///
+/// Model-agnostic on purpose: gateways and clients routinely alias logical model names
+/// (e.g. `custom-local:Claude-Opus-5.5`), so gating on `model.starts_with("claude-")` silently
+/// dropped the client's output budget on those requests and the provider fell back to its
+/// own default. An explicit `max_completion_tokens` always wins.
+fn apply_legacy_max_tokens(request: &mut ChatCompletionRequest, body: &[u8]) {
     #[derive(Deserialize)]
     struct LegacyMaxTokens {
         max_tokens: Option<i32>,
     }
 
-    if request.max_completion_tokens.is_some() || !request.model.starts_with("claude-") {
+    if request.max_completion_tokens.is_some() {
         return;
     }
     request.max_completion_tokens = serde_json::from_slice::<LegacyMaxTokens>(body)
@@ -554,7 +559,7 @@ mod tests {
     use axum::response::Response;
 
     use super::{
-        DefaultLlmErrorResponsePolicy, LlmErrorResponsePolicy, apply_claude_max_tokens,
+        DefaultLlmErrorResponsePolicy, LlmErrorResponsePolicy, apply_legacy_max_tokens,
         provider_error_status, response_model_for_mode,
         selection_model_endpoint_not_supported_message, selection_model_not_supported_message,
         selection_model_required_message,
@@ -712,7 +717,7 @@ mod tests {
         let bytes = body.to_string();
         let mut request: crate::openai_types::ChatCompletionRequest =
             serde_json::from_str(&bytes).expect("valid request");
-        apply_claude_max_tokens(&mut request, bytes.as_bytes());
+        apply_legacy_max_tokens(&mut request, bytes.as_bytes());
         request.max_completion_tokens
     }
 
@@ -740,11 +745,32 @@ mod tests {
     }
 
     #[test]
-    fn non_claude_max_tokens_is_ignored() {
+    fn non_claude_max_tokens_is_honored() {
         let body = serde_json::json!({
             "model": "glm-5.3-flash",
             "messages": [],
             "max_tokens": 32000,
+        });
+
+        assert_eq!(apply_max_tokens(body), Some(32000));
+    }
+
+    #[test]
+    fn aliased_claude_model_max_tokens_is_honored() {
+        let body = serde_json::json!({
+            "model": "custom-local:Claude-Opus-5.5",
+            "messages": [],
+            "max_tokens": 65536,
+        });
+
+        assert_eq!(apply_max_tokens(body), Some(65536));
+    }
+
+    #[test]
+    fn missing_max_tokens_leaves_completion_tokens_unset() {
+        let body = serde_json::json!({
+            "model": "claude-haiku-5-5",
+            "messages": [],
         });
 
         assert_eq!(apply_max_tokens(body), None);
