@@ -11,8 +11,8 @@ use crate::usage_handler::EndpointUsage;
 use super::types::{
     ActiveBlock, AnthropicContentBlock, AnthropicImageSource, AnthropicMessage,
     AnthropicOutputConfig, AnthropicResponse, AnthropicResponseContentBlock, AnthropicThinking,
-    AnthropicTool, AnthropicToolChoice, RequestParts, StreamContentBlock, StreamContentDelta,
-    StreamEvent, StreamState,
+    AnthropicTool, AnthropicToolChoice, CacheControl, RequestParts, StreamContentBlock,
+    StreamContentDelta, StreamEvent, StreamState,
 };
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -143,6 +143,7 @@ pub(super) fn map_request(
                             id,
                             name: call.function.name,
                             input,
+                            cache_control: None,
                         });
                     }
                 }
@@ -162,14 +163,18 @@ pub(super) fn map_request(
                         ProviderError::internal("tool_call_id is required for tool messages")
                     })?;
                 let result_text = extract_text_from_content(&message.content);
-                let content = (!result_text.is_empty())
-                    .then_some(vec![AnthropicContentBlock::Text { text: result_text }]);
+                let content =
+                    (!result_text.is_empty()).then_some(vec![AnthropicContentBlock::Text {
+                        text: result_text,
+                        cache_control: None,
+                    }]);
                 messages.push(AnthropicMessage {
                     role: "user".to_string(),
                     content: vec![AnthropicContentBlock::ToolResult {
                         tool_use_id,
                         content,
                         is_error: None,
+                        cache_control: None,
                     }],
                 });
             }
@@ -213,6 +218,8 @@ pub(super) fn map_request(
             effort: map_effort(effort).to_string(),
         });
 
+    apply_cache_breakpoint(&mut messages);
+
     Ok(RequestParts {
         model: upstream_model,
         max_tokens: request.max_completion_tokens.unwrap_or(default_max_tokens),
@@ -226,6 +233,27 @@ pub(super) fn map_request(
         thinking,
         output_config,
     })
+}
+
+/// Bedrock and the Messages API only cache a prefix ending at an explicit
+/// `cache_control` breakpoint. Place a single breakpoint on the last block of
+/// the last user turn, so tools, system and all prior messages are cached as
+/// one reusable prefix while each new turn stays uncached.
+fn apply_cache_breakpoint(messages: &mut [AnthropicMessage]) {
+    let Some(message) = messages.iter_mut().rev().find(|m| m.role == "user") else {
+        return;
+    };
+    let Some(block) = message.content.last_mut() else {
+        return;
+    };
+    match block {
+        AnthropicContentBlock::Text { cache_control, .. }
+        | AnthropicContentBlock::Image { cache_control, .. }
+        | AnthropicContentBlock::ToolUse { cache_control, .. }
+        | AnthropicContentBlock::ToolResult { cache_control, .. } => {
+            *cache_control = Some(CacheControl::Ephemeral);
+        }
+    }
 }
 
 fn map_sampling_params(
@@ -451,7 +479,10 @@ fn map_regular_content(content: &Content) -> Result<Vec<AnthropicContentBlock>, 
             if text.is_empty() {
                 return Ok(Vec::new());
             }
-            Ok(vec![AnthropicContentBlock::Text { text: text.clone() }])
+            Ok(vec![AnthropicContentBlock::Text {
+                text: text.clone(),
+                cache_control: None,
+            }])
         }
         Content::Parts(parts) => {
             let mut blocks = Vec::new();
@@ -459,12 +490,16 @@ fn map_regular_content(content: &Content) -> Result<Vec<AnthropicContentBlock>, 
                 match part {
                     ContentPart::Text { text } => {
                         if !text.is_empty() {
-                            blocks.push(AnthropicContentBlock::Text { text: text.clone() });
+                            blocks.push(AnthropicContentBlock::Text {
+                                text: text.clone(),
+                                cache_control: None,
+                            });
                         }
                     }
                     ContentPart::Image { image_url } => {
                         blocks.push(AnthropicContentBlock::Image {
                             source: map_image_source(&image_url.url)?,
+                            cache_control: None,
                         });
                     }
                     ContentPart::InputAudio { .. } | ContentPart::File { .. } => {
@@ -608,8 +643,11 @@ mod tests {
     fn map_image_source_serializes_base64_data_url_with_media_type() {
         let source =
             map_image_source("data:image/png;base64,aGVsbG8=").expect("base64 data URL should map");
-        let block = serde_json::to_value(AnthropicContentBlock::Image { source })
-            .expect("image block should serialize");
+        let block = serde_json::to_value(AnthropicContentBlock::Image {
+            source,
+            cache_control: None,
+        })
+        .expect("image block should serialize");
 
         assert_eq!(
             block,
