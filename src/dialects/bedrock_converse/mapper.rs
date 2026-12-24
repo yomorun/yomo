@@ -338,6 +338,8 @@ const BEDROCK_THINKING_BLOCK_BINDING_MODELS: [&str; 7] = [
     "claude-sonnet-5-5",
 ];
 
+const DEFAULT_CLAUDE_MAX_TOKENS: i32 = 65_536;
+
 // Amazon Bedrock documents these capabilities separately. Match the actual
 // deployment ID, including AWS system inference profiles, not the public alias.
 // https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
@@ -755,7 +757,9 @@ pub(super) fn unified_to_model_converse_request(
 ) -> Result<ConverseRequestParts, String> {
     let supports_cache = supports_cache_points(bedrock_model);
     let auto_cache = allows_openai_auto_caching(request)? && supports_cache;
-    let mut parts = unified_to_converse_request(request)?;
+    let default_max_tokens = claude_model_name(bedrock_model).map(|_| DEFAULT_CLAUDE_MAX_TOKENS);
+    let mut parts =
+        unified_to_converse_request_with_default_max_tokens(request, default_max_tokens)?;
     if supports_cache
         && !supports_history_system_messages(bedrock_model)
         && parts
@@ -825,6 +829,13 @@ fn add_openai_cache_points(parts: &mut ConverseRequestParts) {
 /// interleaved function calls rather than projecting through a Chat request.
 pub fn unified_to_converse_request(
     request: &UnifiedRequest,
+) -> Result<ConverseRequestParts, String> {
+    unified_to_converse_request_with_default_max_tokens(request, None)
+}
+
+fn unified_to_converse_request_with_default_max_tokens(
+    request: &UnifiedRequest,
+    default_max_tokens: Option<i32>,
 ) -> Result<ConverseRequestParts, String> {
     let mut messages: Vec<ConverseMessage> = Vec::new();
     let mut system = Vec::new();
@@ -1042,7 +1053,8 @@ pub fn unified_to_converse_request(
         .max_output_tokens
         .map(i32::try_from)
         .transpose()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .or(default_max_tokens);
     let inference = InferenceConfiguration::builder()
         .set_max_tokens(max_tokens)
         .set_temperature(request.options.temperature.map(|value| value as f32))
@@ -3275,6 +3287,44 @@ mod tests {
     }
 
     const SONNET: &str = "global.anthropic.claude-sonnet-5-5";
+
+    #[test]
+    fn claude_uses_default_max_tokens_when_client_omits_budget() {
+        let request = request_from_value(
+            &json!({"model":"alias","messages":[{"role":"user","content":"ask"}]}),
+            UnifiedSourceProtocol::ChatCompletions,
+        )
+        .expect("Chat request");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert_eq!(
+            parts.inference.max_tokens(),
+            Some(DEFAULT_CLAUDE_MAX_TOKENS)
+        );
+    }
+
+    #[test]
+    fn claude_client_max_tokens_overrides_default_budget() {
+        let request = request_from_value(
+            &json!({"model":"alias","max_completion_tokens":8192,
+                "messages":[{"role":"user","content":"ask"}]}),
+            UnifiedSourceProtocol::ChatCompletions,
+        )
+        .expect("Chat request");
+        let parts = unified_to_model_converse_request(&request, SONNET).expect("Converse request");
+        assert_eq!(parts.inference.max_tokens(), Some(8192));
+    }
+
+    #[test]
+    fn non_claude_bedrock_model_keeps_its_unspecified_budget() {
+        let request = request_from_value(
+            &json!({"model":"alias","messages":[{"role":"user","content":"ask"}]}),
+            UnifiedSourceProtocol::ChatCompletions,
+        )
+        .expect("Chat request");
+        let parts = unified_to_model_converse_request(&request, "amazon.nova-pro")
+            .expect("Converse request");
+        assert_eq!(parts.inference.max_tokens(), None);
+    }
 
     #[test]
     fn system_checkpoint_on_empty_text_preserves_the_prefix_boundary() {

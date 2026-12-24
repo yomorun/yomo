@@ -303,7 +303,8 @@ pub fn request_from_value(value: &Value) -> Result<UnifiedRequest, String> {
     let mut options = value.clone();
     options["max_output_tokens"] = value
         .get("max_completion_tokens")
-        .or_else(|| value.get("max_tokens"))
+        .filter(|tokens| !tokens.is_null())
+        .or_else(|| value.get("max_tokens").filter(|tokens| !tokens.is_null()))
         .cloned()
         .unwrap_or(Value::Null);
     options["stop_sequences"] = value
@@ -675,6 +676,32 @@ mod golden_tests {
         UnifiedInputItemKind, UnifiedRole, UnifiedUsageUpdate,
     };
     use futures_util::StreamExt;
+
+    #[test]
+    fn null_max_completion_tokens_falls_back_to_legacy_max_tokens() {
+        let request = request_from_value(&json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": null,
+            "max_tokens": 32000,
+        }))
+        .expect("request");
+
+        assert_eq!(request.options.max_output_tokens, Some(32000));
+    }
+
+    #[test]
+    fn explicit_max_completion_tokens_takes_precedence_over_legacy_max_tokens() {
+        let request = request_from_value(&json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 1000,
+            "max_tokens": 32000,
+        }))
+        .expect("request");
+
+        assert_eq!(request.options.max_output_tokens, Some(1000));
+    }
 
     #[test]
     fn developer_role_encodes_as_system_for_chat_upstreams() {
