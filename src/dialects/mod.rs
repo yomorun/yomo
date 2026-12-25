@@ -17,7 +17,7 @@ use crate::dialects::google_vertex::GoogleVertexProvider;
 use crate::dialects::openai_chat_completions::OpenAiChatCompletionsProvider;
 use crate::dialects::openai_responses::OpenAiResponsesProvider;
 use crate::models::ModelProfileRegistry;
-use crate::provider::Provider;
+use crate::provider::{PromptProvider, Provider};
 use crate::serve_config::{ProviderConfig, ProviderKind, ProviderKindParams};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
@@ -81,24 +81,33 @@ pub fn build_bound_client_with_model_profiles<M: Send + Sync + 'static>(
     if let Some(message) = validate_credentials(&entry.params) {
         return Err(message);
     }
-    let Some(binding) = &entry.binding else {
-        return build_client(entry.kind, &entry.params);
+    let provider: Arc<dyn Provider<M>> = if let Some(binding) = &entry.binding {
+        let profile = model_profiles.resolve(&binding.public_model);
+        match &entry.params {
+            ProviderKindParams::OpenAiChatCompletions(params) => {
+                Arc::new(OpenAiChatCompletionsProvider::new_bound_with_profile(
+                    params,
+                    binding.clone(),
+                    profile,
+                ))
+            }
+            ProviderKindParams::OpenAiResponses(params) => Arc::new(
+                OpenAiResponsesProvider::new_bound_with_profile(params, binding.clone(), profile),
+            ),
+            ProviderKindParams::BedrockConverse(params) => Arc::new(
+                BedrockConverseProvider::new_bound_with_profile(params, binding.clone(), profile),
+            ),
+            ProviderKindParams::GoogleVertex(params) => Arc::new(
+                GoogleVertexProvider::new_bound_with_profile(params, binding.clone(), profile),
+            ),
+        }
+    } else {
+        build_client(entry.kind, &entry.params)?
     };
-    let profile = model_profiles.resolve(&binding.public_model);
-    let provider: Arc<dyn Provider<M>> = match &entry.params {
-        ProviderKindParams::OpenAiChatCompletions(params) => Arc::new(
-            OpenAiChatCompletionsProvider::new_bound_with_profile(params, binding.clone(), profile),
-        ),
-        ProviderKindParams::OpenAiResponses(params) => Arc::new(
-            OpenAiResponsesProvider::new_bound_with_profile(params, binding.clone(), profile),
-        ),
-        ProviderKindParams::BedrockConverse(params) => Arc::new(
-            BedrockConverseProvider::new_bound_with_profile(params, binding.clone(), profile),
-        ),
-        ProviderKindParams::GoogleVertex(params) => Arc::new(
-            GoogleVertexProvider::new_bound_with_profile(params, binding.clone(), profile),
-        ),
+    let Some(prompt) = entry.prompt.as_ref().filter(|prompt| !prompt.is_empty()) else {
+        return Ok(provider);
     };
+    let provider: Arc<dyn Provider<M>> = Arc::new(PromptProvider::new(provider, prompt.clone()));
     Ok(provider)
 }
 

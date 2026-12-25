@@ -1876,6 +1876,105 @@ impl<M: Send + Sync + 'static> Provider<M> for BoundProvider<M> {
     }
 }
 
+/// Applies a configured prompt before a conversation request reaches its dialect provider.
+pub struct PromptProvider<M> {
+    inner: Arc<dyn Provider<M>>,
+    prompt: String,
+}
+
+impl<M> PromptProvider<M> {
+    /// Wrap a provider with a prompt that is prepended to its system instructions.
+    pub fn new(inner: Arc<dyn Provider<M>>, prompt: String) -> Self {
+        Self { inner, prompt }
+    }
+}
+
+#[async_trait]
+impl<M: Send + Sync + 'static> Provider<M> for PromptProvider<M> {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+
+    fn binding(&self) -> Option<&ModelBinding> {
+        self.inner.binding()
+    }
+
+    async fn complete(
+        &self,
+        mut request: UnifiedRequest,
+    ) -> Result<UnifiedResponse, ProviderError> {
+        prepend_prompt(&mut request, &self.prompt);
+        self.inner.complete(request).await
+    }
+
+    async fn stream<'a>(
+        &'a self,
+        mut request: UnifiedRequest,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<UnifiedEvent, ProviderError>> + Send + 'a>>,
+        ProviderError,
+    > {
+        prepend_prompt(&mut request, &self.prompt);
+        self.inner.stream(request).await
+    }
+}
+
+fn prepend_prompt(request: &mut UnifiedRequest, prompt: &str) {
+    if prompt.is_empty() {
+        return;
+    }
+
+    fn amend_system_message(items: &mut [UnifiedInputItem], prompt: &str) -> bool {
+        let Some(item) = items.iter_mut().find(|item| {
+            matches!(
+                item.kind,
+                UnifiedInputItemKind::Message {
+                    role: UnifiedRole::System,
+                    ..
+                }
+            )
+        }) else {
+            return false;
+        };
+        let UnifiedInputItemKind::Message { content, .. } = &mut item.kind else {
+            return false;
+        };
+        if content.iter().any(|part| {
+            matches!(&part.kind, UnifiedContentPartKind::Text { text, .. } if text.contains(prompt))
+        }) {
+            return true;
+        }
+        if content.len() == 1
+            && let UnifiedContentPartKind::Text { text, .. } = &mut content[0].kind
+        {
+            *text = format!("{prompt}\n\n{text}");
+        } else {
+            content.insert(0, UnifiedContentPart::text(format!("{prompt}\n\n")));
+        }
+        true
+    }
+
+    if let Some(instructions) = request.instructions.as_mut()
+        && amend_system_message(instructions, prompt)
+    {
+        return;
+    }
+    if request.source_protocol != Some(UnifiedSourceProtocol::Messages)
+        && amend_system_message(&mut request.input, prompt)
+    {
+        return;
+    }
+
+    request.instructions.get_or_insert_with(Vec::new).insert(
+        0,
+        UnifiedInputItem::new(UnifiedInputItemKind::Message {
+            role: UnifiedRole::System,
+            content: vec![UnifiedContentPart::text(prompt.to_owned())],
+            phase: None,
+        }),
+    );
+}
+
 /// Validate and adapt a request immediately before an upstream call.
 ///
 /// Promotes compatibility controls from `chat_template_kwargs`, then applies the
@@ -2131,6 +2230,56 @@ mod tests {
         let value = serde_json::to_value(&request).expect("serialize request");
 
         assert!(value.get("transport_headers").is_none());
+    }
+
+    #[test]
+    fn configured_prompt_prefixes_existing_system_instruction_once() {
+        let mut request = UnifiedRequest {
+            instructions: Some(vec![UnifiedInputItem::new(UnifiedInputItemKind::Message {
+                role: UnifiedRole::System,
+                content: vec![UnifiedContentPart::text("Be concise.".into())],
+                phase: None,
+            })]),
+            ..UnifiedRequest::default()
+        };
+
+        prepend_prompt(&mut request, "Product prompt.");
+        prepend_prompt(&mut request, "Product prompt.");
+
+        let UnifiedInputItemKind::Message { content, .. } =
+            &request.instructions.as_ref().expect("instructions")[0].kind
+        else {
+            panic!("system message");
+        };
+        let UnifiedContentPartKind::Text { text, .. } = &content[0].kind else {
+            panic!("system text");
+        };
+        assert_eq!(text, "Product prompt.\n\nBe concise.");
+    }
+
+    #[test]
+    fn configured_prompt_uses_global_instructions_for_messages_protocol() {
+        let mut request = UnifiedRequest {
+            source_protocol: Some(UnifiedSourceProtocol::Messages),
+            input: vec![UnifiedInputItem::new(UnifiedInputItemKind::Message {
+                role: UnifiedRole::System,
+                content: vec![UnifiedContentPart::text("Turn-level system text.".into())],
+                phase: None,
+            })],
+            ..UnifiedRequest::default()
+        };
+
+        prepend_prompt(&mut request, "Product prompt.");
+
+        let instructions = request.instructions.expect("global instructions");
+        let UnifiedInputItemKind::Message { content, .. } = &instructions[0].kind else {
+            panic!("system message");
+        };
+        let UnifiedContentPartKind::Text { text, .. } = &content[0].kind else {
+            panic!("system text");
+        };
+        assert_eq!(text, "Product prompt.");
+        assert_eq!(request.input.len(), 1);
     }
 
     fn binding(dialect: Dialect) -> ModelBinding {

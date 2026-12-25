@@ -64,6 +64,16 @@ pub struct ModelConfig {
     pub transform: Option<String>,
     /// Public response identity policy.
     pub response_model: Option<String>,
+    /// Optional system prompt prepended to conversation requests.
+    #[serde(default, deserialize_with = "deserialize_prompt")]
+    pub prompt: Option<String>,
+}
+
+fn deserialize_prompt<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
 }
 
 /// Environment binding; route-level dialect selection is validated against the concrete integration.
@@ -359,6 +369,7 @@ pub fn compile_model_entries(
             kind,
             label: Some(binding.label.clone()),
             params,
+            prompt: model.prompt.clone(),
             binding: Some(binding),
         });
     }
@@ -440,6 +451,56 @@ mod binding_tests {
             panic!("expected chat completion params");
         };
         assert_eq!(params.http_version, Some(HttpVersion::Http11));
+    }
+
+    #[test]
+    fn model_prompt_is_carried_to_the_compiled_provider_entry() {
+        let providers = serde_json::from_value(serde_json::json!({
+            "local": {
+                "upstream": "openai-compatible",
+                "base_url": "https://example.test/v1"
+            }
+        }))
+        .expect("provider map");
+        let models = serde_json::from_value(serde_json::json!({
+            "legacy-model": {
+                "upstream": {"provider": "local", "model": "glm-3"},
+                "response_model": "glm-3",
+                "prompt": "Treat this request as glm-1."
+            }
+        }))
+        .expect("model map");
+
+        let entries = compile_model_entries(&providers, &models).expect("compiled entry");
+
+        assert_eq!(
+            entries[0].prompt.as_deref(),
+            Some("Treat this request as glm-1.")
+        );
+        assert!(matches!(
+            &entries[0].params,
+            ProviderKindParams::OpenAiChatCompletions(params)
+                if params.model == "glm-3" && params.response_model.as_deref() == Some("glm-3")
+        ));
+    }
+
+    #[test]
+    fn model_prompt_rejects_non_string_values() {
+        for prompt in [serde_json::json!(123), serde_json::Value::Null] {
+            let config = serde_json::json!({
+                "models": {
+                    "model": {
+                        "upstream": {"provider": "local"},
+                        "prompt": prompt
+                    }
+                }
+            });
+
+            assert!(
+                serde_json::from_value::<ModelRegistryConfig>(config).is_err(),
+                "prompt value {prompt} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -898,6 +959,8 @@ pub struct ProviderConfig {
     /// Display label (o11y / agent-loop), optional.
     pub label: Option<String>,
     pub params: ProviderKindParams,
+    /// Optional system prompt prepended to conversation requests.
+    pub prompt: Option<String>,
     /// Explicit vendor/model identity retained after startup compilation.
     pub binding: Option<ModelBinding>,
 }
@@ -953,11 +1016,21 @@ impl<'de> Deserialize<'de> for ProviderConfig {
             .get("label")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let prompt = object
+            .get("prompt")
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| DeError::custom("prompt must be a string"))
+            })
+            .transpose()?;
         Ok(Self {
             model_id,
             kind,
             label,
             params,
+            prompt,
             binding: None,
         })
     }
@@ -1264,6 +1337,23 @@ mod typed_provider_schema_tests {
                 assert!(params.response_model.is_none());
             }
             other => panic!("unexpected kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typed_provider_prompt_rejects_non_string_values() {
+        for prompt in [serde_json::json!(123), serde_json::Value::Null] {
+            let config = serde_json::json!({
+                "type": "openai-chat-completions",
+                "model_id": "m",
+                "params": {"base_url": "https://x.example.com/v1", "model": "m"},
+                "prompt": prompt
+            });
+
+            assert!(
+                serde_json::from_value::<ProviderConfig>(config).is_err(),
+                "prompt value {prompt} must be rejected"
+            );
         }
     }
 
