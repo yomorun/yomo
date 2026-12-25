@@ -7,17 +7,20 @@
 //! Binding: Volcengine Ark / Chat Completions deployment `glm-5-3-260814`.
 //! Reasoning effort: low, high, max; other standard levels are rejected.
 //! Thinking: always on; only `enabled` is accepted.
-//! Sampling: explicit top-k is rejected. Input and output are text-only.
+//! Sampling: explicit top-k is rejected. Image and inline file input are supported; output is text-only.
 
 use crate::models::{ModelProfile, ModelProfileError};
 use crate::openai_types::ChatCompletionRequest;
-use crate::provider::{ReasoningEffortLevel, UnifiedRequest};
+use crate::provider::{
+    ReasoningEffortLevel, UnifiedContentPart, UnifiedContentPartKind, UnifiedInputItemKind,
+    UnifiedRequest, UnifiedToolOutput,
+};
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
 use super::profile_support::{
-    has_non_text_content, is_chat_binding, preserve_raw_thinking, reject_top_k, to_chat_request,
-    unsupported_capability, validate_named_effort, validate_thinking_modes,
+    is_chat_binding, preserve_raw_thinking, reject_top_k, to_chat_request, unsupported_capability,
+    validate_named_effort, validate_thinking_modes,
 };
 
 /// GLM-5.3 documents `low`, `high`, and `max` reasoning effort.
@@ -26,6 +29,41 @@ const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[
     ReasoningEffortLevel::High,
     ReasoningEffortLevel::Max,
 ];
+
+fn has_unsupported_non_text_content(request: &UnifiedRequest) -> bool {
+    let has_unsupported_part = |parts: &[UnifiedContentPart]| {
+        parts.iter().any(|part| {
+            !matches!(
+                &part.kind,
+                UnifiedContentPartKind::Text { .. }
+                    | UnifiedContentPartKind::Refusal { .. }
+                    | UnifiedContentPartKind::Thinking { .. }
+                    | UnifiedContentPartKind::RedactedThinking { .. }
+                    | UnifiedContentPartKind::Image { .. }
+                    | UnifiedContentPartKind::File { .. }
+            )
+        })
+    };
+
+    request
+        .instructions
+        .iter()
+        .flatten()
+        .chain(&request.input)
+        .any(|item| match &item.kind {
+            UnifiedInputItemKind::Message { content, .. } => has_unsupported_part(content),
+            UnifiedInputItemKind::FunctionCallOutput {
+                output: UnifiedToolOutput::Content(content),
+                ..
+            } => has_unsupported_part(content),
+            UnifiedInputItemKind::Reasoning {
+                content: Some(content),
+                ..
+            } => has_unsupported_part(content),
+            UnifiedInputItemKind::Other { .. } => true,
+            _ => false,
+        })
+}
 
 /// GLM-5.3 profile for its exact public model name.
 pub struct Glm53Profile;
@@ -52,9 +90,9 @@ impl ModelProfile for Glm53Profile {
         )?;
         validate_thinking_modes(request.options.thinking.as_ref(), &["enabled"], model)?;
         reject_top_k(request, model)?;
-        if has_non_text_content(request) {
+        if has_unsupported_non_text_content(request) {
             return Err(unsupported_capability(
-                "GLM-5.3 accepts text-only input",
+                "GLM-5.3 supports text, image, and inline file input",
                 "messages",
             ));
         }
@@ -141,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_is_scoped_by_upstream_and_rejects_disabled_or_multimodal_semantics() {
+    fn profile_is_scoped_by_upstream_and_rejects_disabled_thinking() {
         let request = api::request_from_value(
             &json!({
                 "model":"glm-5.3",
@@ -180,8 +218,11 @@ mod tests {
             Glm53Profile.to_openai_chat_request(&disabled, &binding(Upstream::VolcengineArk)),
             Err(ModelProfileError::UnsupportedCapability { .. })
         ));
+    }
 
-        let image = api::request_from_value(
+    #[test]
+    fn preserves_image_input_for_volcengine_deployment() {
+        let request = api::request_from_value(
             &json!({
                 "model":"glm-5.3",
                 "messages":[{
@@ -195,8 +236,72 @@ mod tests {
             UnifiedSourceProtocol::ChatCompletions,
         )
         .expect("parse GLM-5.3 request");
+        let converted = Glm53Profile
+            .to_openai_chat_request(&request, &binding(Upstream::VolcengineArk))
+            .expect("convert GLM-5.3 image request")
+            .expect("profile handles the Volcengine deployment");
+        let converted = serde_json::to_value(converted).expect("serialize converted request");
+        assert_eq!(converted["messages"][0]["content"][1]["type"], "image_url");
+        assert_eq!(
+            converted["messages"][0]["content"][1]["image_url"]["url"],
+            "https://example.com/image.png"
+        );
+    }
+
+    #[test]
+    fn preserves_file_input_for_volcengine_deployment() {
+        let file_data = "data:text/plain;base64,SGVsbG8gZnJvbSBhIGZpbGUu";
+        let request = api::request_from_value(
+            &json!({
+                "model":"glm-5.3",
+                "messages":[{
+                    "role":"user",
+                    "content":[
+                        {"type":"text","text":"read this file"},
+                        {
+                            "type":"file",
+                            "file":{
+                                "filename":"probe.txt",
+                                "mime_type":"text/plain",
+                                "file_data":file_data
+                            }
+                        }
+                    ]
+                }]
+            }),
+            UnifiedSourceProtocol::ChatCompletions,
+        )
+        .expect("parse GLM-5.3 file request");
+        let converted = Glm53Profile
+            .to_openai_chat_request(&request, &binding(Upstream::VolcengineArk))
+            .expect("convert GLM-5.3 file request")
+            .expect("profile handles the Volcengine deployment");
+        let converted = serde_json::to_value(converted).expect("serialize converted request");
+        assert_eq!(converted["messages"][0]["content"][1]["type"], "file");
+        assert_eq!(
+            converted["messages"][0]["content"][1]["file"]["file_data"],
+            file_data
+        );
+    }
+
+    #[test]
+    fn rejects_unverified_remote_file_url_input() {
+        let request = api::request_from_value(
+            &json!({
+                "model":"glm-5.3",
+                "messages":[{
+                    "role":"user",
+                    "content":[{
+                        "type":"file_url",
+                        "file_url":{"url":"https://example.com/report.pdf"}
+                    }]
+                }]
+            }),
+            UnifiedSourceProtocol::ChatCompletions,
+        )
+        .expect("parse GLM-5.3 file URL request");
         assert!(matches!(
-            Glm53Profile.to_openai_chat_request(&image, &binding(Upstream::VolcengineArk)),
+            Glm53Profile.to_openai_chat_request(&request, &binding(Upstream::VolcengineArk)),
             Err(ModelProfileError::UnsupportedCapability { .. })
         ));
     }
