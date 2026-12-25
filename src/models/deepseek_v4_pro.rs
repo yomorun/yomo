@@ -3,16 +3,26 @@
 //! Source: <https://ark.volcengine.com/region:cn-beijing/docs/deep-thinking>
 //!
 //! Binding: Volcengine Ark / Chat Completions deployment `deepseek-v4-pro-ga-260813`.
-//! Reasoning effort: none, low, high, max; other standard levels are rejected.
+//! Reasoning effort: none, minimal, low, medium, high, xhigh, and max.
 //! Thinking: enabled or disabled; conflicting explicit controls are rejected.
 
 use crate::models::{ModelProfile, ModelProfileError};
 use crate::openai_types::ChatCompletionRequest;
-use crate::provider::UnifiedRequest;
+use crate::provider::{ReasoningEffortLevel, UnifiedRequest};
 use crate::serve_config::ModelBinding;
 use crate::upstreams::Upstream;
 
-use super::profile_support::{is_chat_binding, to_deepseek_v4_chat_request};
+use super::profile_support::{is_chat_binding, to_deepseek_v4_chat_request_with_efforts};
+
+const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[
+    ReasoningEffortLevel::None,
+    ReasoningEffortLevel::Minimal,
+    ReasoningEffortLevel::Low,
+    ReasoningEffortLevel::Medium,
+    ReasoningEffortLevel::High,
+    ReasoningEffortLevel::XHigh,
+    ReasoningEffortLevel::Max,
+];
 
 /// DeepSeek V4 Pro profile shared by its public aliases.
 pub struct DeepseekV4ProProfile;
@@ -31,14 +41,15 @@ impl ModelProfile for DeepseekV4ProProfile {
             return Ok(None);
         }
 
-        to_deepseek_v4_chat_request(request, &binding.public_model).map(Some)
+        to_deepseek_v4_chat_request_with_efforts(request, &binding.public_model, SUPPORTED_EFFORTS)
+            .map(Some)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::dialects::Dialect;
-    use crate::models::{ModelProfile, ModelProfileError};
+    use crate::models::ModelProfile;
     use crate::provider::{
         UnifiedContentPart, UnifiedInputItem, UnifiedInputItemKind, UnifiedRequest, UnifiedRole,
     };
@@ -73,15 +84,22 @@ mod tests {
     }
 
     #[test]
-    fn pro_aliases_reject_unknown_standard_levels_using_the_public_name() {
+    fn pro_aliases_preserve_all_upstream_accepted_effort_levels() {
         for public_model in ["deepseek-v4-pro", "deepseek-v4-pro-0813"] {
-            let error = DeepseekV4ProProfile
-                .to_openai_chat_request(&request("medium"), &binding(public_model))
-                .expect_err("unsupported effort must not be changed");
-            assert!(
-                matches!(error, ModelProfileError::UnsupportedCapability { message, param: Some(param) }
-                    if param == "reasoning_effort" && message.starts_with(&format!("{public_model} does not support")))
-            );
+            for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+                let converted = DeepseekV4ProProfile
+                    .to_openai_chat_request(&request(effort), &binding(public_model))
+                    .expect("convert supported effort")
+                    .expect("profile handles the Ark Pro deployment");
+                assert_eq!(
+                    converted
+                        .reasoning_effort
+                        .as_ref()
+                        .and_then(|value| value.as_str()),
+                    Some(effort),
+                    "{public_model} should preserve {effort}"
+                );
+            }
         }
     }
 }

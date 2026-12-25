@@ -739,14 +739,28 @@ mod tests {
             binding.upstream_model = deployment.to_owned();
             let request = gpt_request(model, Dialect::OpenAiChatCompletions, Some("medium"));
             let profile = profiles.resolve(model);
-            let error = profile
-                .to_openai_chat_request(&request, &binding)
-                .expect_err("the exact deployment rejects unsupported standard effort");
-            assert!(
-                matches!(&error, ModelProfileError::UnsupportedCapability { param: Some(param), .. }
-                if param == "reasoning_effort"),
-                "{model}: {error:?}"
-            );
+            if model.starts_with("deepseek-v4-pro") {
+                let body = profile
+                    .to_openai_chat_request(&request, &binding)
+                    .expect("the exact Pro deployment accepts medium effort")
+                    .expect("the Pro profile handles its exact deployment");
+                assert_eq!(
+                    body.reasoning_effort
+                        .as_ref()
+                        .and_then(|effort| effort.as_str()),
+                    Some("medium"),
+                    "{model}"
+                );
+            } else {
+                let error = profile
+                    .to_openai_chat_request(&request, &binding)
+                    .expect_err("this exact deployment rejects unsupported standard effort");
+                assert!(
+                    matches!(&error, ModelProfileError::UnsupportedCapability { param: Some(param), .. }
+                    if param == "reasoning_effort"),
+                    "{model}: {error:?}"
+                );
+            }
 
             let mut rebound = binding.clone();
             rebound.upstream_model = "different-deployment".to_owned();

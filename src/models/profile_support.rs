@@ -72,8 +72,16 @@ pub(super) fn to_deepseek_v4_chat_request(
         ReasoningEffortLevel::High,
         ReasoningEffortLevel::Max,
     ];
+    to_deepseek_v4_chat_request_with_efforts(request, public_model, SUPPORTED_EFFORTS)
+}
+
+pub(super) fn to_deepseek_v4_chat_request_with_efforts(
+    request: &UnifiedRequest,
+    public_model: &str,
+    supported_efforts: &[ReasoningEffortLevel],
+) -> Result<ChatCompletionRequest, ModelProfileError> {
     let effort = request.options.reasoning_effort.as_ref();
-    validate_named_effort(effort, SUPPORTED_EFFORTS, public_model)?;
+    validate_named_effort(effort, supported_efforts, public_model)?;
 
     validate_thinking_modes(
         request.options.thinking.as_ref(),
