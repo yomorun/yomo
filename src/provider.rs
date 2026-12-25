@@ -2147,6 +2147,8 @@ pub fn validate_bound_request(
             format.get("type").and_then(Value::as_str) == Some("json_schema")
                 && format.get("json_schema").is_none()
         })
+        && !(request.source_protocol == Some(UnifiedSourceProtocol::Responses)
+            && dialect == Dialect::OpenAiResponses)
         && dialect != Dialect::AnthropicMessages
     {
         return Err(invalid("Messages output_config.format mapping"));
@@ -2375,6 +2377,46 @@ mod tests {
             Some("high"),
             "agent adaptation still promotes chat_template_kwargs controls"
         );
+    }
+
+    #[test]
+    fn openai_responses_accepts_native_json_schema_format() {
+        let request = crate::api::responses::request_from_value(&json!({
+            "model": "public-model",
+            "input": "hello",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "answer",
+                    "schema": {"type": "object"}
+                }
+            }
+        }))
+        .expect("native Responses request");
+
+        assert!(validate_bound_request(&request, &binding(Dialect::OpenAiResponses)).is_ok());
+    }
+
+    #[test]
+    fn openai_responses_still_rejects_messages_json_schema_format() {
+        let request = crate::api::messages::request_from_value(&json!({
+            "model": "public-model",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "hello"}],
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {"type": "object"}
+                }
+            }
+        }))
+        .expect("native Messages request");
+
+        assert!(matches!(
+            validate_bound_request(&request, &binding(Dialect::OpenAiResponses)),
+            Err(ProviderError::Public { error, .. })
+                if error.param.as_deref() == Some("Messages output_config.format mapping")
+        ));
     }
 
     #[test]
