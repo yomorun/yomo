@@ -5,7 +5,7 @@
 //! - <https://ark.volcengine.com/region:cn-beijing/docs/chat-api>
 //!
 //! Binding: Volcengine Ark / Chat Completions deployment `glm-5-3-260814`.
-//! Reasoning effort: low, high, max; other standard levels are rejected.
+//! Reasoning effort: none, minimal, low, medium, high, xhigh, and max.
 //! Thinking: always on; only `enabled` is accepted.
 //! Sampling: explicit top-k is rejected. Image and inline file input are supported; output is text-only.
 
@@ -23,10 +23,14 @@ use super::profile_support::{
     validate_named_effort, validate_thinking_modes,
 };
 
-/// GLM-5.3 documents `low`, `high`, and `max` reasoning effort.
+/// GLM-5.3's Volcengine deployment accepts all standard reasoning-effort levels.
 const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[
+    ReasoningEffortLevel::None,
+    ReasoningEffortLevel::Minimal,
     ReasoningEffortLevel::Low,
+    ReasoningEffortLevel::Medium,
     ReasoningEffortLevel::High,
+    ReasoningEffortLevel::XHigh,
     ReasoningEffortLevel::Max,
 ];
 
@@ -307,11 +311,15 @@ mod tests {
     }
 
     #[test]
-    fn preserves_supported_and_omitted_effort() {
+    fn preserves_all_upstream_accepted_effort_levels_and_omitted_effort() {
         for effort in [
             None,
+            Some("none"),
+            Some("minimal"),
             Some("low"),
+            Some("medium"),
             Some("high"),
+            Some("xhigh"),
             Some("max"),
             Some("vendor-specific"),
         ] {
@@ -329,23 +337,6 @@ mod tests {
                     .as_ref()
                     .and_then(|value| value.as_str()),
                 effort
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_unsupported_effort_without_rewriting() {
-        for effort in ["none", "minimal", "medium", "xhigh"] {
-            let value = json!({"model":"glm-5.3","messages":[{"role":"user","content":"hello"}],"reasoning_effort":effort});
-            let error = Glm53Profile
-                .to_openai_chat_request(
-                    &api::request_from_value(&value, UnifiedSourceProtocol::ChatCompletions)
-                        .expect("parse request"),
-                    &binding(Upstream::VolcengineArk),
-                )
-                .expect_err("unsupported reasoning effort");
-            assert!(
-                matches!(error, ModelProfileError::UnsupportedCapability { param: Some(param), .. } if param == "reasoning_effort")
             );
         }
     }
