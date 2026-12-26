@@ -9,9 +9,8 @@
 //! Binding: TokenHub / Chat Completions deployment `hy4-flash`. Yomo registers
 //! this profile under the public model `hy4-flash`; aliases can register the
 //! same profile for that deployment.
-//! Reasoning effort: `high` (default) and `no_think` (`none` in the unified
-//! request). Other standard levels are rejected; omission keeps the upstream
-//! default.
+//! Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and
+//! `max` are accepted by the upstream; `none` is sent as `no_think`.
 //! Thinking: `enabled` or `disabled`; bare `adaptive` means the model default
 //! (enabled) and is omitted. Adaptive thinking with extra controls, conflicting
 //! effort and thinking modes, and token budgets for disabled thinking are rejected.
@@ -59,8 +58,15 @@ const SUPPORTED_IMAGE_MIMES: &[&str] = &[
 const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 const SUPPORTED_IMAGE_DETAILS: &[&str] = &["auto", "low", "high"];
 // `none` and the native `no_think` spelling both disable reasoning.
-const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] =
-    &[ReasoningEffortLevel::None, ReasoningEffortLevel::High];
+const SUPPORTED_EFFORTS: &[ReasoningEffortLevel] = &[
+    ReasoningEffortLevel::None,
+    ReasoningEffortLevel::Minimal,
+    ReasoningEffortLevel::Low,
+    ReasoningEffortLevel::Medium,
+    ReasoningEffortLevel::High,
+    ReasoningEffortLevel::XHigh,
+    ReasoningEffortLevel::Max,
+];
 
 /// Request profile for the `hy4-flash` TokenHub Chat Completions deployment.
 pub struct Hy4FlashProfile;
@@ -83,6 +89,16 @@ impl ModelProfile for Hy4FlashProfile {
             SUPPORTED_EFFORTS,
             display_model,
         )?;
+        if let Some(ReasoningEffort::Other(effort)) = request.options.reasoning_effort.as_ref()
+            && effort != NO_THINK_EFFORT
+        {
+            return Err(unsupported_capability(
+                format!(
+                    "{display_model} does not support reasoning_effort `{effort}`; supported levels: none, minimal, low, medium, high, xhigh, max"
+                ),
+                "reasoning_effort",
+            ));
+        }
         if let Some(fields) = request.options.thinking.as_ref().and_then(Value::as_object)
             && fields.get("type").and_then(Value::as_str) == Some("adaptive")
             && fields.len() > 1
@@ -941,32 +957,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_named_efforts_and_names_the_public_alias() {
+    fn rejects_unrecognized_efforts_and_names_the_public_alias() {
         let mut binding = binding(
             Upstream::Tokenhub,
             "hy4-flash",
             Dialect::OpenAiChatCompletions,
         );
         binding.public_model = "public-alias".to_owned();
-        for effort in ["minimal", "low", "medium", "xhigh", "max"] {
-            let request = chat_request(json!({
-                "model": "public-alias",
-                "messages": [{"role": "user", "content": "hello"}],
-                "reasoning_effort": effort
-            }));
-            let error = Hy4FlashProfile
-                .to_openai_chat_request(&request, &binding)
-                .expect_err("unsupported effort must not be replaced");
-            assert_eq!(
-                error,
-                ModelProfileError::UnsupportedCapability {
-                    message: format!(
-                        "public-alias does not support reasoning_effort `{effort}`; supported levels: none, high"
-                    ),
-                    param: Some("reasoning_effort".to_owned()),
-                }
-            );
-        }
+        let effort = "not-a-real-effort";
+        let request = chat_request(json!({
+            "model": "public-alias",
+            "messages": [{"role": "user", "content": "hello"}],
+            "reasoning_effort": effort
+        }));
+        let error = Hy4FlashProfile
+            .to_openai_chat_request(&request, &binding)
+            .expect_err("unsupported effort must not be replaced");
+        assert_eq!(
+            error,
+            ModelProfileError::UnsupportedCapability {
+                message: format!(
+                    "public-alias does not support reasoning_effort `{effort}`; supported levels: none, minimal, low, medium, high, xhigh, max"
+                ),
+                param: Some("reasoning_effort".to_owned()),
+            }
+        );
     }
 
     #[test]
@@ -979,10 +994,14 @@ mod tests {
         );
         for (input, expected) in [
             (None, None),
+            (Some(json!("minimal")), Some(json!("minimal"))),
+            (Some(json!("low")), Some(json!("low"))),
             (Some(json!("high")), Some(json!("high"))),
+            (Some(json!("medium")), Some(json!("medium"))),
+            (Some(json!("xhigh")), Some(json!("xhigh"))),
+            (Some(json!("max")), Some(json!("max"))),
             (Some(json!("none")), Some(json!("no_think"))),
             (Some(json!("no_think")), Some(json!("no_think"))),
-            (Some(json!("vendor-level")), Some(json!("vendor-level"))),
             (Some(json!(7)), Some(json!(7))),
         ] {
             let request = chat_request(json!({
